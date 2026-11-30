@@ -45,13 +45,14 @@
 
 > 判据：**动手写 kernel 之前，先算出它占端到端多少。** 占比 <5% 就该停手——这和项目④里"写了 plugin 但判定不该用"是同一条判据的第二次出现。
 
-### ② 形状固定是钥匙，但分页不是拿到它的唯一方式
+### ② 分页不是为了上图
 
-- **（更正）**"dense 的 `level` 每步 +1 → 捕获不了"这句是错的：水位只是一个 Python 整数，它只用来往预分配成 `cap` 宽的 mask 里写 1；`m0e_manual_graph.py` 用 dense `StaticCache` + 固定宽 mask 手动捕获就有 **5.27 ms**，`m2b_continuous.py` 的 96 请求 / 24 槽也是 dense + 图；
-- 分页之后 `block_table` / `seq` / KV 池形状全部恒定 → 一步一张图，**3.1–3.3×**；
-- `skipping cudagraphs due to mutated inputs` 是 **`torch.compile(mode="reduce-overhead")`** 的检查（inductor 看到编译函数的输入被原地写就放弃），**不是手动捕获的限制**（手动 `torch.cuda.graph` 只录 op）：同一块 `StaticCache`，M0d 的 D 组被拒绝，M0e 手动捕获成功。
+- 图只要求"形状不随步数变"。**dense 缓存也能满足**：`m0e_manual_graph.py`（dense + 图，**5.27 ms**）、`m2b_continuous.py`（96 请求 / 24 槽，也是 dense + 图）。
+- 分页解决的是 dense 的**共享水位**问题：`level` 每步 +1 → 每一行都要读 `level` 长度的 KV，`cap` 还得按整轮总步数预留（96/24 要 388 个 position）。
+- 分页把水位拆掉：每行只读自己的块。显存 **36.0 → 11.2 MiB**，速度与 dense SDPA **打平（1.07×/0.98×）**。
+- `skipping cudagraphs due to mutated inputs` 是 **`torch.compile`** 的检查，不是手动捕获的限制（M0d 被拒绝、M0e 成功）。
 
-> 判据：**分页买的不是"能不能上图"，而是"上图之后在大 batch、长上下文、持续补位时不亏"。**
+> 判据：**图管"每步少花多少钱"，分页管"每行只花自己的钱"。两件事正交。**
 
 ### ③ 验收工具要先被验收
 
