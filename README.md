@@ -65,11 +65,11 @@
 | 写了 kernel 就该包成 plugin | 收益 **2%**，代价是静默丢点 → **判定不该** | 项目④ §4 |
 | GPU 版 NMS 一定更快 | 跨主机边界时慢 **180×**；但融进同一 kernel 后快 **10×** | 项目② §9 |
 | 把 NMS 做进引擎更省 | 它与 CUDA Graph 互斥：省 0.06 ms，**赔 1.4 ms** | 项目② §19 |
-| 分页 attention 会让注意力变快 | 与连续 KV **打平（1.07×/0.98×）**；它真正的价值是让形状固定、从而能上图 | 项目⑤ M3 |
+| 分页 attention 会让注意力变快 | 与连续 KV **打平（1.07×/0.98×）**；它的价值是**按需显存 + 每行独立长度**（"能上图"dense 也做得到，见项目⑤ M0e） | 项目⑤ M3 |
 | 连续批处理能大幅提升吞吐 | 步数少 **25%**、利用率 +20 pt，吞吐只 **+5%** —— 补位的 prefill 把收益还回去了 | 项目⑤ M2 |
 | chunked prefill 是免费的 | 中位数 +10~42%，新请求 TTFT 从 0 步变 7 步 | 项目⑤ M4 |
 | decode 慢是因为算得多 | 一次 decode **1851 个算子**，其中 47% 是 `view`/`transpose`，矩阵乘只占 9% | 项目⑤ M0c |
-| 形状固定就能上 CUDA Graph | 形状只是必要条件；`StaticCache` 原地写 `cumulative_length` → `skipping cudagraphs due to mutated inputs` | 项目⑤ M0d |
+| 形状固定就能上 CUDA Graph | 形状只是必要条件，而 `skipping cudagraphs due to mutated inputs` 是 **`torch.compile`** 的检查；手动捕获同一块 `StaticCache` 是成功的（M0e 5.27 ms） | 项目⑤ M0d / M0e |
 
 ---
 

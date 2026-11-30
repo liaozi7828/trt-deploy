@@ -25,7 +25,7 @@
 | **M1** 静态 batch | 等长请求合批 | batch 8 → 416 tok/s，batch 128 → **3267 tok/s（58.8×）**；ITL 几乎不变 | 加 batch 到显存用尽（74%）都**不会**变成带宽问题 |
 | **M2a** 变长请求 | serial / pad_max / bucket | pad_max **5.09×**、bucket 4.40×（**反而低 14%**） | **decode 阶段"步数"比"填充量"贵得多**（85 步 vs 31 步 → 80 GB vs 29 GB 权重读） |
 | **M2b** 连续批处理 | 逐行 mask（无填充）+ 单张图 + 批量 prefill | 步数 **−25%**、槽位利用率 61→82%，吞吐只 **+5%** | 补位是"一次一条"的 prefill，把省下的步数又还回去了（[报告](m2b_writeup.md)） |
-| **M3** 分页 KV | 块表 + Triton 分页 attention + 整步上图 | 显存 **36.0 → 11.2 MiB（3.2×）**；kernel 比 gather 快 **3.44×**、与连续 KV **打平（1.07×/0.98×）**；整步图 **3.1–3.3×**、48 行 **6559 tok/s** | **分页不是为了更快，是为了让形状固定成为可能**，形状固定才是那 3 倍（[报告](m3_writeup.md)） |
+| **M3** 分页 KV | 块表 + Triton 分页 attention + 整步上图 | 显存 **36.0 → 11.2 MiB（3.2×）**；kernel 比 gather 快 **3.44×**、与连续 KV **打平（1.07×/0.98×）**；整步图 **3.1–3.3×**、48 行 **6559 tok/s** | **分页不是为了更快**；它买的是按需显存与每行独立长度（"能上图"dense 也做得到，M0e 5.27 ms），形状恒定只是顺带的性质（[报告](m3_writeup.md)） |
 | **M4** chunked prefill | 抢占式切块 + `q_len>1` 分页 kernel | 尖峰 **490 → 262 ms（−47%）**，中位数 +10%，新请求 TTFT 0→7 步；1024 token 切 15 块 **59.7 → 430.5 ms** | 切块代价 **99.8% 在"每块一次完整前向"**，attention kernel 只占 0.43 ms（[报告](m4_writeup.md)） |
 | **M5** prefix caching | 块级链式哈希 + refcount + 只登记满块 | 命中 TTFT **94 → 31 ms（3.0×）**，8 条请求总 prefill **2.44×**，token 全一致 | 命中后的 30 ms **就是一次前向的地板**，不是残余计算（[报告](m5_writeup.md)） |
 
@@ -45,13 +45,13 @@
 
 > 判据：**动手写 kernel 之前，先算出它占端到端多少。** 占比 <5% 就该停手——这和项目④里"写了 plugin 但判定不该用"是同一条判据的第二次出现。
 
-### ② 形状固定是一切的钥匙
+### ② 形状固定是钥匙，但分页不是拿到它的唯一方式
 
-- dense cache 的 `level` 每步 +1，`attention_mask` 长度每步变 → **永远捕获不了**；
+- **（更正）**"dense 的 `level` 每步 +1 → 捕获不了"这句是错的：水位只是一个 Python 整数，它只用来往预分配成 `cap` 宽的 mask 里写 1；`m0e_manual_graph.py` 用 dense `StaticCache` + 固定宽 mask 手动捕获就有 **5.27 ms**，`m2b_continuous.py` 的 96 请求 / 24 槽也是 dense + 图；
 - 分页之后 `block_table` / `seq` / KV 池形状全部恒定 → 一步一张图，**3.1–3.3×**；
-- 但形状固定只是**必要条件**：`StaticCache` 的 `cumulative_length` 是原地写，cache 又是 `forward()` 的输入 → `skipping cudagraphs due to mutated inputs`。
+- `skipping cudagraphs due to mutated inputs` 是 **`torch.compile(mode="reduce-overhead")`** 的检查（inductor 看到编译函数的输入被原地写就放弃），**不是手动捕获的限制**（手动 `torch.cuda.graph` 只录 op）：同一块 `StaticCache`，M0d 的 D 组被拒绝，M0e 手动捕获成功。
 
-> 判据：**能不能上图 = 形状恒定 ∧ 不原地写图的输入。**
+> 判据：**分页买的不是"能不能上图"，而是"上图之后在大 batch、长上下文、持续补位时不亏"。**
 
 ### ③ 验收工具要先被验收
 
