@@ -1,0 +1,57 @@
+# 无 GPU / 无 torch 的镜像：只为验证"部署外壳"本身。
+#
+# 它干什么：在一个干净容器里跑桩引擎（`--engine fake`），把 HTTP、SSE、`/metrics`、
+# 优雅退出、非 root、HEALTHCHECK 全部走一遍。这些和显卡无关，却恰恰是"镜像能不能
+# 起来"最常出问题的地方（工作目录、入口形式、信号转发、时区、编码）。
+#
+# 它不干什么：不提供任何真实推理能力。要真模型请看同目录的 `Dockerfile`。
+#
+# 为什么单独一个文件而不是给 Dockerfile 加 ARG：主镜像的依赖层是"torch + CUDA"，
+# 加上开关会让两个用途互相牵制（改一处要同时想到另一处）。两个文件各自简单，
+# 代价只是重复几行 ENV —— 这个代价比"一个文件两种语义"便宜。
+#
+# 构建：  docker build -f Dockerfile.fake -t p6-serving:fake .
+#         # 国内加一句会快 10 倍以上（实测 PyPI 直连 65 KB/s）：
+#         docker build -f Dockerfile.fake -t p6-serving:fake \
+#           --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ .
+# 冒烟：  docker run --rm -p 8000:8000 p6-serving:fake
+#         curl -s localhost:8000/healthz
+
+FROM python:3.12-slim
+
+# 默认官方源（公开仓库不该悄悄指向某个地区镜像）；国内构建时用 --build-arg 覆盖。
+# 注意用 ARG 而不是 ENV：ENV 会把它写进镜像，让这个镜像在别的网络环境下也能"记住"
+# 一个不该记住的配置。
+ARG PIP_INDEX_URL=https://pypi.org/simple
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /app
+
+# 桩引擎只用到 fastapi / uvicorn / httpx，不装 torch：
+# server.py → protocol/runtime/sched/blocks/stats/calib_text 全是标准库实现，
+# run_bench.py 的桩引擎也只用 random/time（这条链上没有任何 torch import）。
+# 也**不装 curl**：HEALTHCHECK 用 python 自己发请求就够，能省掉一次 apt-get
+# （本机实测 apt 装 curl + ca-certificates 要 281 秒，比装 Python 依赖还久）。
+RUN python -m pip install --index-url "$PIP_INDEX_URL" \
+        "fastapi>=0.115" "uvicorn[standard]>=0.30" "httpx>=0.27"
+
+COPY . /app
+
+# 构建期自检：纯 Python 的调度器/分配器/协议如果有问题，镜像构建不出来。
+RUN python _selftest.py && python _selftest_runtime.py
+
+RUN useradd -m -u 10001 app && chown -R app:app /app
+USER app
+
+EXPOSE 8000
+
+# 用容器内自带的 python 做健康检查，避免为了 curl 引入 apt 层。
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD python -c "import urllib.request as u,sys; sys.exit(0 if u.urlopen('http://127.0.0.1:8000/healthz',timeout=2).status==200 else 1)"
+
+ENTRYPOINT ["python", "server.py"]
+CMD ["--engine", "fake", "--host", "0.0.0.0", "--port", "8000"]

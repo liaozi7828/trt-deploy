@@ -41,7 +41,11 @@ except Exception:                                     # noqa: BLE001
     tl = None                                         # type: ignore[assignment]
     HAVE_TRITON = False
 
-NEG_INF = -1e30
+# 注意：kernel 里**不能**引用模块级常量。
+#   Triton 3.x 的 @jit 只允许访问「实例化成 constexpr」的全局变量，普通的
+#   `NEG_INF = -1e30` 会在编译期报：
+#     NameError("Cannot access global variable NEG_INF from within @jit'ed function")
+#   所以每个 kernel 内部直接写 -1e30 字面量（共 6 处，改的时候要一起改）。
 
 
 def require_triton() -> None:
@@ -77,7 +81,7 @@ if HAVE_TRITON:
         offs_d = tl.arange(0, D)
         q = tl.load(Q + b * s_qb + h * s_qh + offs_d)
 
-        m_i = tl.full([1], NEG_INF, tl.float32)
+        m_i = tl.full([1], -1e30, tl.float32)
         l_i = tl.zeros([1], tl.float32)
         acc = tl.zeros([D], tl.float32)
 
@@ -91,7 +95,7 @@ if HAVE_TRITON:
             v = tl.load(V + blk * s_v_blk + offs_t[:, None] * s_v_t
                         + kvh * s_v_h + offs_d[None, :])
             s = tl.sum(k * q[None, :], axis=1) * SM_SCALE
-            s = tl.where(kp < seq, s, NEG_INF)
+            s = tl.where(kp < seq, s, -1e30)
             m_new = tl.maximum(m_i, tl.max(s, 0))
             alpha = tl.exp(m_i - m_new)
             p = tl.exp(s - m_new)
@@ -104,7 +108,7 @@ if HAVE_TRITON:
 
     @triton.jit
     def _paged_decode_q8(
-        Q, Kq, Vq, SK, SV, BT, SEQ, Out,
+        Q, Kq, Vq, SKP, SVP, BT, SEQ, Out,
         s_qb, s_qh,
         s_k_blk, s_k_t, s_k_h,
         s_v_blk, s_v_t, s_v_h,
@@ -122,12 +126,17 @@ if HAVE_TRITON:
         offs_d = tl.arange(0, D)
         q = tl.load(Q + b * s_qb + h * s_qh + offs_d)
 
-        # 反量化 scale：每层每张量一个标量（标定一次、全程固定）。
-        # 放在循环外面读一次 —— 循环里每块再读就是 2×nblk 次多余访存。
-        sk = tl.load(SK)
-        sv = tl.load(SV)
+        # K 和 V 的反量化 scale 都是**每头每通道一个**（`SKP`/`SVP` 是指针，
+        # 形状 HKV×D）。为什么必须细到通道级而不是每层一个标量：
+        # K 里存在极少数"离群通道"（本项目实测 L8 的 |K|max = 223，而同一层
+        # 典型值只有 ~10）。用一个标量覆盖整层，量化步长会被那个离群值撑到
+        # 1.75，正常值只剩 5 个量化格 —— 实测 attention 输出误差 17%，整句
+        # 生成退化成「。。。。」；改成 per-channel 后降到 1% 量级。
+        # V 同理（实测 per-layer 往返 1.7% vs per-channel 0.40%）。
+        sk_vec = tl.load(SKP + kvh * D + offs_d)      # (D,)
+        sv_vec = tl.load(SVP + kvh * D + offs_d)      # (D,)
 
-        m_i = tl.full([1], NEG_INF, tl.float32)
+        m_i = tl.full([1], -1e30, tl.float32)
         l_i = tl.zeros([1], tl.float32)
         acc = tl.zeros([D], tl.float32)
 
@@ -140,10 +149,10 @@ if HAVE_TRITON:
                          + kvh * s_k_h + offs_d[None, :])
             vq = tl.load(Vq + blk * s_v_blk + offs_t[:, None] * s_v_t
                          + kvh * s_v_h + offs_d[None, :])
-            k = kq.to(tl.float32) * sk
-            v = vq.to(tl.float32) * sv
+            k = kq.to(tl.float32) * sk_vec[None, :]
+            v = vq.to(tl.float32) * sv_vec[None, :]
             s = tl.sum(k * q[None, :].to(tl.float32), axis=1) * SM_SCALE
-            s = tl.where(kp < seq, s, NEG_INF)
+            s = tl.where(kp < seq, s, -1e30)
             m_new = tl.maximum(m_i, tl.max(s, 0))
             alpha = tl.exp(m_i - m_new)
             p = tl.exp(s - m_new)
@@ -190,11 +199,14 @@ if HAVE_TRITON:
         # 这个 query 能看到的最后一个 key（含自己）
         limit = tl.minimum(pos0 + offs_m, length - 1)
 
-        m_i = tl.full([BM], NEG_INF, tl.float32)
+        m_i = tl.full([BM], -1e30, tl.float32)
         l_i = tl.zeros([BM], tl.float32)
         acc = tl.zeros([BM, D], tl.float32)
 
-        nblk = tl.cdiv(pos0 + start + T, BS)
+        # 只需要扫到「本 m-block 最后一个 query 能看到的位置」，不必扫完整个 chunk：
+        #   本块最后一个 query 的绝对位置 = pos0 + start + BM - 1，
+        #   再与 length-1 取小。少扫的部分原来会被 mask 掉，纯属多算。
+        nblk = tl.cdiv(tl.minimum(pos0 + start + BM, length), BS)
         for i in range(0, nblk):
             blk = tl.load(BT + b * s_bt_b + i * s_bt_t)
             offs_t = tl.arange(0, BS)
@@ -204,7 +216,7 @@ if HAVE_TRITON:
             v = tl.load(V + blk * s_v_blk + offs_t[:, None] * s_v_t
                         + kvh * s_v_h + offs_d[None, :] * s_v_d)
             s = tl.dot(q, tl.trans(k)) * SM_SCALE          # (BM, BS)
-            s = tl.where(kp[None, :] <= limit[:, None], s, NEG_INF)
+            s = tl.where(kp[None, :] <= limit[:, None], s, -1e30)
             m_new = tl.maximum(m_i, tl.max(s, 1))
             alpha = tl.exp(m_i - m_new)
             p = tl.exp(s - m_new[:, None])
@@ -219,20 +231,42 @@ if HAVE_TRITON:
 
 
 # ============================================================ 调用入口
+def _check_row_tensor(name: str, t, rows: int) -> None:
+    """校验「按行取值的张量」参数。
+
+    为什么单独校验：kernel 里对它们做的是 `tl.load(POS + b)`，
+    要求它是**指针**。传 Python int（或 0 维张量）时 Triton 会把它当标量，
+    报一句很难懂的
+        Unsupported ptr type triton.language.int32 in `tl.load`
+    —— 报错点在内核编译期，离真正的调用点隔了二十层。这里提前拦住并说清楚。
+    """
+    if not isinstance(t, torch.Tensor):
+        raise TypeError(
+            f"{name} 必须是 1 维 int32 张量（kernel 里按行 tl.load 取值），"
+            f"收到 {type(t).__name__}。改成 "
+            f"torch.tensor([{name}], dtype=torch.int32, device=...) 即可。")
+    if t.dim() != 1:
+        raise ValueError(f"{name} 必须是 1 维，收到 shape={tuple(t.shape)}")
+    if t.numel() < rows:
+        raise ValueError(f"{name} 的元素数 {t.numel()} 少于行数 {rows}")
+
+
 def paged_decode(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
                  block_table: torch.Tensor, seq: torch.Tensor,
                  block_size: int, scale: float,
                  k_scale: torch.Tensor | None = None,
-                 v_scale: torch.Tensor | None = None) -> torch.Tensor:
+                 v_scale: float | None = None) -> torch.Tensor:
     """一次 decode 的 attention。
 
     q           : (rows, n_q_heads, 1, head_dim) —— 与 HF 的布局一致
                   （也接受 (rows, n_q_heads, head_dim)，返回同秩；engine 走这条）
     block_table : (rows, max_blocks) int32，只读
     seq         : (rows,) int32，每行当前长度（含正在算的这个 token）
+    k_scale     : int8 池必填，`(n_kv_heads, head_dim)` 张量，**每头每通道**
+    v_scale     : int8 池必填，Python float，每层一个
     返回         : 与 q 同秩，fp16
 
-    `k_scale/v_scale` 不为 None 时走 int8 路径（pool 是 int8，scale 是标量）。
+    `k_scale/v_scale` 不为 None 时走 int8 路径（pool 是 int8）。
     """
     require_triton()
     squeezed = q.dim() == 3
@@ -243,6 +277,7 @@ def paged_decode(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
     rows, hq, qlen, d = q.shape
     if qlen != 1:
         raise ValueError(f"paged_decode 只处理 q_len == 1，收到 {qlen}")
+    _check_row_tensor("seq", seq, rows)
     if pool_k.dtype == torch.int8:
         if k_scale is None or v_scale is None:
             raise ValueError("int8 池必须同时给 k_scale / v_scale")
@@ -269,9 +304,14 @@ def _decode_q8(q, pool_k, pool_v, k_scale, v_scale, block_table, seq,
                block_size: int, scale: float) -> torch.Tensor:
     rows, hq, _, d = q.shape
     hkv = pool_k.shape[2]
+    # K/V 的 scale 是**每头每通道一个** → 必须是指针（张量），不能是标量：
+    # 一个标量覆盖整层会被离群通道撑爆（实测 L8 步长 1.75，attention 输出
+    # 误差 17%，整句生成退化成「。。。。」）。标量进来直接报错，不静默降级。
+    kp = _scale_ptr(k_scale, "k_scale", hkv, d, q.device)
+    vp = _scale_ptr(v_scale, "v_scale", hkv, d, q.device)
     out = torch.empty(rows, hq, 1, d, dtype=torch.float16, device=q.device)
     _paged_decode_q8[(rows * hq,)](
-        q, pool_k, pool_v, k_scale, v_scale, block_table, seq, out,
+        q, pool_k, pool_v, kp, vp, block_table, seq, out,
         q.stride(0), q.stride(1),
         pool_k.stride(0), pool_k.stride(1), pool_k.stride(2),
         pool_v.stride(0), pool_v.stride(1), pool_v.stride(2),
@@ -281,6 +321,19 @@ def _decode_q8(q, pool_k, pool_v, k_scale, v_scale, block_table, seq,
         num_warps=1,
     )
     return out
+
+
+def _scale_ptr(scale, name: str, hkv: int, d: int, device) -> torch.Tensor:
+    """把 per-channel scale 规整成 kernel 能用的连续 fp32 指针。"""
+    if not torch.is_tensor(scale):
+        raise TypeError(
+            f"int8 KV 的 {name} 必须是张量 (n_kv_heads, head_dim)；"
+            f"收到 {type(scale).__name__}。K/V 都存在离群通道，"
+            "per-layer 标量会把量化步长撑到正常值的几十倍。")
+    t = scale.reshape(-1).contiguous().to(device=device, dtype=torch.float32)
+    if t.numel() != hkv * d:
+        raise ValueError(f"{name} 元素数 {t.numel()} != n_kv_heads*head_dim = {hkv * d}")
+    return t
 
 
 def paged_prefill(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
@@ -300,6 +353,8 @@ def paged_prefill(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
             "prefill 用 fp16 池算（见 engine.prefill_chunk 的说明）")
     rows, hq, t, d = q.shape
     hkv = pool_k.shape[2]
+    _check_row_tensor("pos", pos, rows)
+    _check_row_tensor("length", length, rows)
     out = torch.empty_like(q)
     n_mb = triton.cdiv(t, bm)
     grid = (rows * hq * n_mb,)
@@ -323,11 +378,31 @@ def block_of(block_table: torch.Tensor, row: int, pos: int,
     return int(block_table[row, pos // block_size]), pos % block_size
 
 
+def chan_scale_tensor(scale, hkv: int, d: int, device,
+                      dtype=torch.float32, name: str = "scale") -> torch.Tensor:
+    """把 per-channel 的量化 scale 规整成能广播到 `(n, hkv, d)` 的 `(1, hkv, d)`。
+
+    K 和 V 共用（两个都是每头每通道一个）。
+    形状接受 `(hkv, d)` 或 `(hkv*d,)`。**标量直接报错**：per-layer 标量会被
+    离群通道撑爆（实测 K 的 L8 步长 1.75、attention 输出误差 17%，生成退化成
+    「。。。。」），所以不做静默降级，也不留开关。
+    """
+    if not torch.is_tensor(scale):
+        raise TypeError(
+            f"{name} 必须是张量 (n_kv_heads, head_dim)；收到 {type(scale).__name__}。"
+            "per-layer 标量会被离群通道撑大量化步长")
+    t = scale.to(device=device, dtype=dtype)
+    if t.numel() != hkv * d:
+        raise ValueError(
+            f"{name} 元素数 {t.numel()} != n_kv_heads*head_dim = {hkv}*{d}")
+    return t.reshape(1, hkv, d)
+
+
 def write_tokens(pool_k: torch.Tensor, pool_v: torch.Tensor,
                  block_table: torch.Tensor, row: int, start: int,
                  keys: torch.Tensor, values: torch.Tensor,
-                 block_size: int, k_scale: float | None = None,
-                 v_scale: float | None = None) -> None:
+                 block_size: int, k_scale=None,
+                 v_scale=None) -> None:
     """把一段 (n, hkv, d) 的 KV 写进池子的指定行。
 
     用一次高级索引完成（每次写入是**一个 kernel**，不是 n 个）：
@@ -336,7 +411,8 @@ def write_tokens(pool_k: torch.Tensor, pool_v: torch.Tensor,
         pool_k[blk, off] = keys[i]
 
     池是 int8 时必须给 `k_scale/v_scale`（对称量化，`round(x/s)` 截到 ±127）。
-    直接 `.to(torch.int8)` 会截断成 0/±1，那是**静默的全错**，所以这里硬拦。
+    两者都是 `(hkv, d)` 张量（每头每通道）。直接 `.to(torch.int8)` 会截断成
+    0/±1，那是**静默的全错**，所以这里硬拦。
     """
     n = keys.shape[0]
     if n == 0:
@@ -345,9 +421,11 @@ def write_tokens(pool_k: torch.Tensor, pool_v: torch.Tensor,
     if int8:
         if k_scale is None or v_scale is None:
             raise ValueError("池是 int8，写入必须给 k_scale / v_scale")
-        k_src = torch.clamp((keys.float() / float(k_scale)).round(), -127,
-                            127).to(torch.int8)
-        v_src = torch.clamp((values.float() / float(v_scale)).round(), -127,
+        hkv, d = pool_k.shape[2], pool_k.shape[3]
+        ks = chan_scale_tensor(k_scale, hkv, d, keys.device, name="k_scale")
+        vs = chan_scale_tensor(v_scale, hkv, d, values.device, name="v_scale")
+        k_src = torch.clamp((keys.float() / ks).round(), -127, 127).to(torch.int8)
+        v_src = torch.clamp((values.float() / vs).round(), -127,
                             127).to(torch.int8)
     else:
         k_src = keys.to(pool_k.dtype)
@@ -365,22 +443,48 @@ def absmax_scale(x: torch.Tensor, floor: float = 1e-6) -> float:
     return max(m / 127.0, floor)
 
 
+def channel_scale(x: torch.Tensor, floor: float = 1e-6) -> torch.Tensor:
+    """per-(head, channel) 的对称量化 scale = max|x| / 127，形状 `(hkv, d)`。
+
+    `x` 的形状是 `(..., hkv, d)`（例如一块池 `(n_blocks, bs, hkv, d)` 或
+    `(n_tokens, hkv, d)`），除最后两维之外全部 reduce。
+    """
+    if x.numel() == 0:
+        raise ValueError("channel_scale 收到空张量")
+    m = x.detach().float().abs().flatten(0, -3).amax(dim=0)   # (hkv, d)
+    return m.clamp_min(floor * 127.0) / 127.0
+
+
 def quantize_kv(keys: torch.Tensor, values: torch.Tensor,
-                k_scale: float, v_scale: float
+                k_scale, v_scale
                 ) -> tuple[torch.Tensor, torch.Tensor, float]:
-    """fp16 → int8（对称、per-tensor-per-layer）。
+    """fp16 → int8（对称量化），K 和 V 都是**每头每通道**一个 scale。
+
+    为什么粒度必须细到通道级：`scale = absmax/127`，只要某一维有离群值，
+    该维的量化步长就被撑大，正常值只剩几个量化格。本项目实测 L8 的
+    |K|max = 223 而同一层典型值 ~10 —— per-layer 标量时步长 1.75、
+    attention 输出误差 17%、整句生成退化成「。。。。」；改成 per-channel
+    后降到 1% 量级。V 也一样（per-layer 往返 1.7% vs per-channel 0.40%）。
+    所以两者都用 `(hkv, d)` 张量，不再有"K 细 V 粗"的不对称结构。
 
     返回 `(kq, vq, 截断率)`。截断率 = 被 clamp 掉的元素比例 —— 用固定 scale
     标定时它应当是 0；不为 0 就说明 scale 估小了，量化误差会失控。
 
     为什么不做 per-block scale：一块里会被多次追加写入（decode 每步一个字），
     块级 scale 需要每次写入都更新并让已写入的值跟着变 —— 那就不是量化而是
-    重写了。vLLM 的 FP8 KV 也是 per-tensor/per-head 粒度。
+    重写了。
     """
-    kf = keys.float() / k_scale
-    vf = values.float() / v_scale
-    k_clip = (kf.abs() > 127).sum().item()
-    v_clip = (vf.abs() > 127).sum().item()
+    hkv, d = keys.shape[-2], keys.shape[-1]
+    ks = chan_scale_tensor(k_scale, hkv, d, keys.device, name="k_scale")
+    vs = chan_scale_tensor(v_scale, hkv, d, values.device, name="v_scale")
+    kf = keys.float() / ks
+    vf = values.float() / vs
+    # 截断率按 |x/s| > 127.5 统计，而不是 > 127：`absmax/127` 这个 scale 会让
+    # 最大的那个元素恰好等于 127，float32 除法再 rounding 一下就可能变成
+    # 127.0000x —— 它 `.round()` 之后仍然精确回到 127，**没有丢信息**。
+    # 真正丢信息的是越过 127.5（round 到 128 再被 clamp 回 127）的值。
+    k_clip = (kf.abs() > 127.5).sum().item()
+    v_clip = (vf.abs() > 127.5).sum().item()
     n = max(1, kf.numel() + vf.numel())
     kq = torch.clamp(kf.round(), -127, 127).to(torch.int8)
     vq = torch.clamp(vf.round(), -127, 127).to(torch.int8)
@@ -389,9 +493,8 @@ def quantize_kv(keys: torch.Tensor, values: torch.Tensor,
 
 def gather_sdpa(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
                 block_table: torch.Tensor, seq: torch.Tensor,
-                block_size: int, scale: float,
-                k_scale: float | None = None,
-                v_scale: float | None = None) -> torch.Tensor:
+                block_size: int, scale: float, k_scale=None,
+                v_scale=None) -> torch.Tensor:
     """纯 torch 兜底路径：按块表拼出 dense KV 再交给 SDPA。
 
     三个用途：
@@ -420,12 +523,29 @@ def gather_sdpa(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
     if pool_k.dtype == torch.int8:
         if k_scale is None or v_scale is None:
             raise ValueError("int8 池必须同时给 k_scale / v_scale")
-        k = (k.float() * float(k_scale)).to(torch.float16)
-        v = (v.float() * float(v_scale)).to(torch.float16)
+        ks = chan_scale_tensor(k_scale, hkv, d, q.device, name="k_scale")
+        vs = chan_scale_tensor(v_scale, hkv, d, q.device, name="v_scale")
+        k = (k.float() * ks).to(torch.float16)
+        v = (v.float() * vs).to(torch.float16)
     k = k[:, :maxlen].transpose(1, 2)                       # (rows, hkv, L, d)
     v = v[:, :maxlen].transpose(1, 2)
-    keep = (torch.arange(maxlen, device=q.device)[None, :] < seq[:, None])
-    keep = keep[:, None, None, :]
+    # ⚠️ 这里必须同时上**两个 mask**：padding（超过 seq 的槽位）和 **causal**
+    #   （不能看未来）。只上 padding mask 的话 q_len == 1 完全正确（最后那个
+    #    token 前面没有任何未来位置），但 q_len > 1 的 prefill 会**看到未来**
+    #   —— int8 池的 prefill 正好走这条路，实测让 logits 相对误差到 85%、
+    #   生成退化成「。。。。」。这个 bug 之所以活了很久，是因为所有 decode
+    #   形状的自检都只跑 q_len == 1。
+    short = seq < qlen
+    if bool(short.any()):
+        raise ValueError(
+            f"prefill chunk 长度 {qlen} 超过该行总长 {seq[short].tolist()}："
+            "调用方的 pos/seq 记账错了")
+    kpos = torch.arange(maxlen, device=q.device).view(1, 1, maxlen)
+    qpos = (torch.arange(qlen, device=q.device).view(1, qlen)
+            + (seq.view(rows, 1) - qlen))                   # (rows, qlen)
+    keep = (kpos <= qpos.view(rows, qlen, 1)) \
+        & (kpos < seq.view(rows, 1, 1))
+    keep = keep.view(rows, 1, qlen, maxlen)
     out = torch.nn.functional.scaled_dot_product_attention(
         q, k, v, attn_mask=keep, scale=scale, enable_gqa=(hq != hkv))
     return out.squeeze(2) if squeezed else out

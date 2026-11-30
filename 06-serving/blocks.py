@@ -219,6 +219,19 @@ class BlockAllocator:
         self.stats.n_prefix_hit_blocks += len(blocks)
         return len(blocks) * self.block_size, blocks
 
+    def prefix_hash_state(self, tokens: list[int]) -> int:
+        """前 `len(tokens)//block_size` 个写满块的滚动哈希。
+
+        增量登记必须从"已经登记到哪儿"的哈希继续往后链，不能从 `_SEED` 重开：
+        从 `_SEED` 只链后几块，算出来的哈希与 `match_prefix` 对同一前缀算出的
+        哈希**不是同一个数**（等于把缓存键算错了），而且不同前缀还可能撞上。
+        """
+        h = _SEED
+        bs = self.block_size
+        for i in range(len(tokens) // bs):
+            h = _chain(h, tokens[i * bs:(i + 1) * bs])
+        return h
+
     def commit_prefix(self, tokens: list[int], blocks: list[int]) -> int:
         """把已经写满的块登记进前缀缓存，返回新登记的块数。
 
@@ -237,6 +250,32 @@ class BlockAllocator:
             self.block_hash[b] = h
             n_new += 1
         return n_new
+
+    def commit_prefix_incremental(self, tokens: list[int], blocks: list[int],
+                                  hash_state: int = 0,
+                                  n_cached: int = 0) -> tuple[int, int]:
+        """增量登记：只处理 `n_cached` 之后**新写满**的块，返回 `(新hash状态, 已登记块数)`。
+
+        为什么要有增量版本：`commit_prefix` 只在请求**结束时**调用，于是"同时在跑
+        的相同前缀请求"永远等不到别人写完——12 条共享 512 token 前缀的请求，命中
+        长度为 0。vLLM 的做法是块一写满就进哈希表，所以后来者立刻能命中。
+
+        代价：朴素实现每步都要从头算 `O(全文)` 个哈希（512 token 就是 32 个块，
+        16 行并发时每步上千次哈希），在 Python 里能到毫秒级。所以把滚动哈希和
+        已登记块数挂在请求上，每步只算**新增的那一两块**。
+        """
+        bs = self.block_size
+        full = min(len(tokens) // bs, len(blocks))
+        h = hash_state or _SEED
+        for i in range(max(0, n_cached), full):
+            h = _chain(h, tokens[i * bs:(i + 1) * bs])
+            b = blocks[i]
+            if h in self.cache:
+                continue
+            self.drop_prefix(b)          # 一块只能挂一个哈希
+            self.cache[h] = b
+            self.block_hash[b] = h
+        return h, full
 
     def drop_prefix(self, block: int) -> None:
         """把一个块从缓存索引里摘掉（块要被覆盖写、或已有别的哈希在用它时）。"""

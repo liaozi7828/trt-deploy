@@ -95,13 +95,25 @@ async def _closed_loop(args, prompts: list[list[int]]) -> list[dict]:
 
 
 async def _open_loop(args, prompts: list[list[int]]) -> list[dict]:
+    """开环：按 **Poisson 到达时刻** 发请求，发出去就不管它跑完没有。
+
+    ⚠️ 这里曾经有两个 bug，测出来的 TTFT 全是假的（1583 ms，而服务端自己
+       报的是 53 ms）：
+       ① `due = t_start + i*0.0 + gap`——到达时刻**没有累加**，每条都落在
+          `t_start + Exp(1/qps)` 上，于是 32 条请求在 1 秒内糊成一坨，开环变
+          突发，排队当然爆炸。正确写法是累加：`due += Exp(1/qps)`。
+       ② 连接池只给了 `concurrency + 8` 条连接，而在途请求可以远多于
+          `concurrency`，多出来的请求卡在**客户端**等连接，TTFT 里混进了
+          客户端排队——这也是"客户端 TTFT ≫ 服务端 TTFT"的第二个来源。
+          开环模式必须允许 `requests` 条并发连接。
+    """
     rng = random.Random(args.seed)
     out: list[dict] = []
     url = args.url
     tasks: list[asyncio.Task] = []
 
     async with httpx.AsyncClient(limits=httpx.Limits(
-            max_connections=args.concurrency + 8)) as client:
+            max_connections=args.requests + 8)) as client:
         async def fire(i: int):
             r = await _one(client, url, prompts[i % len(prompts)],
                            args.max_new, args.timeout)
@@ -109,10 +121,10 @@ async def _open_loop(args, prompts: list[list[int]]) -> list[dict]:
             out.append(r)
 
         t_start = time.perf_counter()
+        due = t_start
         for i in range(args.requests):
-            # Poisson 到达：间隔 ~ Exp(qps)
             gap = rng.expovariate(args.qps) if args.qps > 0 else 0.0
-            due = t_start + i * 0.0 + gap
+            due += gap                       # ← 累加，才是真正的到达序列
             now = time.perf_counter()
             if due > now:
                 await asyncio.sleep(due - now)
@@ -153,7 +165,13 @@ def _report(rows: list[dict], wall_s: float, args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="LLM serving 压测客户端（会读 SSE）")
     ap.add_argument("--url", default="http://127.0.0.1:8000")
-    ap.add_argument("--mode", choices=("open", "closed"), default="closed")
+    ap.add_argument("--mode", choices=("open", "closed"), default="closed",
+                    help="open = Poisson 到达（开环）；closed = 固定并发（闭环）")
+    # 与 run_bench.py 保持同一套写法：两个快捷开关，免得记 --mode 的值
+    ap.add_argument("--open-loop", dest="open_loop", action="store_true",
+                    help="等价于 --mode open")
+    ap.add_argument("--closed-loop", dest="closed_loop", action="store_true",
+                    help="等价于 --mode closed（默认）")
     ap.add_argument("--requests", type=int, default=32)
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--qps", type=float, default=4.0, help="open 模式下的到达率")
@@ -163,6 +181,10 @@ def main(argv=None) -> int:
     ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
+    if args.open_loop:
+        args.mode = "open"
+    if args.closed_loop:
+        args.mode = "closed"
 
     if args.dataset:
         prompts = []

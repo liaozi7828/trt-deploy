@@ -25,8 +25,9 @@ import sys
 
 import torch
 
-from paged_attn import (HAVE_TRITON, gather_sdpa, paged_decode, paged_prefill,
-                        quantize_kv, require_triton, write_tokens)
+from paged_attn import (HAVE_TRITON, channel_scale, gather_sdpa, paged_decode,
+                        paged_prefill, quantize_kv, require_triton,
+                        write_tokens)
 
 FAILS: list[str] = []
 
@@ -35,6 +36,11 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     print(f"  {'OK ' if cond else 'FAIL'} {name}" + (f" · {detail}" if detail else ""))
     if not cond:
         FAILS.append(name)
+
+
+def warn(msg: str) -> None:
+    """提示但不计入失败：用来标注"这条检查虽然通过，但分辨力不足"。"""
+    print(f"  WARN {msg}")
 
 
 def make_pools(rows_blocks: int, bs: int, hkv: int, d: int, dtype=torch.float16,
@@ -146,18 +152,61 @@ def main(argv=None) -> int:
     check("kernel vs 朴素循环（相对误差 < 2e-2）", rel_naive < 2e-2,
           f"rel={rel_naive:.3e}")
 
+    # ------------------------------------------------------------------ 4b
+    print("\n=== 4b. prefill（q_len > 1）的 causal 正确性 ===")
+    # 为什么单独一节：`gather_sdpa` 曾经只上 padding mask、忘了 causal，
+    #   q_len == 1 时**完全看不出问题**（最后那个 token 前面没有未来），
+    #   但 int8 池的 prefill 正是走 gather_sdpa → logits 相对误差 85%、
+    #   生成退化成「。。。。」。下面的不变量不需要任何参照实现：
+    #   v[t] 的全部元素都等于 t，那么位置 t 的输出是 {0..t} 的凸组合，
+    #   必然落在 [0, t] 内。偷看未来会立刻 > t。
+    bt1 = torch.arange(2, dtype=torch.int32, device=device).reshape(1, 2)
+    tq = bs
+    p1k, p1v = make_pools(2, bs, hkv, d, device=device)
+    grad = torch.arange(tq, device=device, dtype=torch.float16).view(tq, 1)
+    for h in range(hkv):
+        p1v[0][:, h, :] = grad.expand(tq, d)
+        p1k[0][:, h, :] = torch.randn(bs, d, device=device, dtype=torch.float16)
+    q1 = torch.randn(1, hq, tq, d, device=device, dtype=torch.float16)
+    pos1 = torch.tensor([0], dtype=torch.int32, device=device)
+    len1 = torch.tensor([tq], dtype=torch.int32, device=device)
+    o_gs = gather_sdpa(q1, p1k, p1v, bt1, len1, bs, scale)
+    got = o_gs[0, :, :, 0].float()                       # (hq, tq)
+    want_max = torch.arange(tq, device=device).float().view(1, tq)
+    causal_ok = bool((got <= want_max + 2e-2).all()) and bool((got >= -2e-2).all())
+    check("gather_sdpa 不偷看未来（输出 ∈ [0, t]）", causal_ok,
+          f"越界 {(got > want_max + 2e-2).sum().item()} 项 · "
+          f"最大 {got.max().item():.2f} vs 上界 {tq - 1}")
+
+    o_pf = paged_prefill(q1, p1k, p1v, bt1, pos1, len1, bs, scale)
+    rel_pf = float((o_pf.float() - o_gs.float()).norm() / o_gs.float().norm())
+    check("paged_prefill（kernel） vs gather_sdpa（torch）", rel_pf < 2e-2,
+          f"rel={rel_pf:.3e}")
+
     # ------------------------------------------------------------------ 5
     print("\n=== 5. int8 KV ===")
     k_f = pk.float()
     v_f = pv.float()
-    k_scale = float(k_f.abs().max()) / 127.0 + 1e-8
-    v_scale = float(v_f.abs().max()) / 127.0 + 1e-8
+    # K 和 V 都用**每头每通道**的 scale（与引擎一致）。
+    # 只给标量的话 `paged_decode` 会直接抛 TypeError —— 那是故意的：
+    # 两个都存在离群通道，标量 scale 会让 attention 输出误差涨到 17%。
+    k_scale = channel_scale(pk)                    # (hkv, d) fp32
+    v_scale = channel_scale(pv)                    # (hkv, d) fp32
     kq, vq, clip = quantize_kv(pk, pv, k_scale, v_scale)
-    k_deq = kq.float() * k_scale
+    k_deq = kq.float() * k_scale.view(1, 1, hkv, d)
+    v_deq = vq.float() * v_scale.view(1, 1, hkv, d)
     rel_q = float((k_deq - k_f).norm() / k_f.norm())
+    rel_vq = float((v_deq - v_f).norm() / v_f.norm())
     check("int8 量化误差（相对 < 1e-2）", rel_q < 1e-2,
-          f"rel={rel_q:.3e} · 截断率={clip * 100:.4f}%")
+          f"k rel={rel_q:.3e} · v rel={rel_vq:.3e} · 截断率={clip * 100:.4f}%")
     check("截断率为 0", clip == 0.0, f"{clip:.6f}")
+    # 标量 scale 必须被拦下（防止有人退回粗粒度）
+    try:
+        paged_decode(q, kq, vq, bt, seqs, bs, scale, 0.5, 0.5)
+        scalar_rejected = False
+    except TypeError:
+        scalar_rejected = True
+    check("标量 scale 被 TypeError 拦下", scalar_rejected)
     pk8, pv8 = kq, vq
     out_k8 = paged_decode(q, pk8, pv8, bt, seqs, bs, scale, k_scale, v_scale)
     rel8 = float((out_k8.float() - out_g.float()).norm() / out_g.float().norm())
@@ -165,35 +214,95 @@ def main(argv=None) -> int:
 
     # ------------------------------------------------------------------ 6
     print("\n=== 6. CUDA Graph（decode 一步） ===")
-    ids = torch.zeros(1, 1, dtype=torch.long, device=device)
-    pos = torch.zeros(1, 1, dtype=torch.long, device=device)
+    # 捕获窗口里有一个硬规矩：**不能有任何主机同步**。
+    #   写错法 1：int(pos[0]) / .item()  → 捕获期直接报错
+    #   写错法 2：torch.tensor([...]) 新建张量 → 在捕获里建张量会走另一条分配路径
+    # 所以下面全部用「预先分配好的张量 + 原地写 + 设备端下标」：
+    #   p // bs、p % bs 由 GPU 算出来，index_put_ 是 kernel，可捕获。
+    gpk, gpv = make_pools(nb, bs, hkv, d, device=device)
+    gbt = torch.arange(nb, dtype=torch.int32, device=device).reshape(1, nb)
+    # ⚠️ 起点必须从 bs 开始，而且 bs 之前的那段是「只读上下文」。
+    #   一开始我让 gpos 从 0 开始、gseq=bs，等于每步 attention 都会读到
+    #   0..bs-1 里**还没写过**的位置；那些位置的内容在两次运行之间是不同的
+    #   （第一次运行写过、第二次没复位），于是 eager 与 replay 比的是
+    #   "两段不同的输入"，不是"捕获是否忠实"。这就是上一版 FAIL 的真因：
+    #       eager [61,61,29,29,61,60] vs graph [35,35,43,43,5,5]
+    #   现在：0..bs-1 是固定上下文（永不被写），写入从 bs 开始往后追加。
+    gseq = torch.full((1,), bs, dtype=torch.int32, device=device)   # 当前 KV 长度
+    gpos = torch.full((1,), bs, dtype=torch.long, device=device)    # 下一个写入位置
+    kseq = torch.randn(nb * bs, hkv, d, device=device, dtype=torch.float16)
+    vseq = torch.randn(nb * bs, hkv, d, device=device, dtype=torch.float16)
+    gq = torch.empty(1, hq, 1, d, device=device, dtype=torch.float16)
+    gids = torch.zeros(1, 1, dtype=torch.long, device=device)
+    gbt_flat = torch.arange(nb, dtype=torch.long, device=device)   # gbt 只有一行
+    # 这张表只用来制造「上一步的 token 影响下一步的输入」——
+    # 没有 lm_head 的裸 attention 没有词表，但必须有反馈链，
+    # 否则每步输入恒等、token 恒等，"图与 eager 一致"就等于什么都没证明。
+    gemb = torch.randn(64, hq, d, device=device, dtype=torch.float16)
 
+    # ⚠️ 捕获窗口里的另一条硬规矩：**不要用 0 维张量当下标**。
+    #   `t[scalar_tensor]` 会走 select 语义 → PyTorch 需要把那个值取回主机 →
+    #   capture 立即被作废（cudaErrorStreamCaptureInvalidated）。
+    #   一律改成 index_select / index_put_（纯 kernel，下标全程留在显存里）。
     def step():
-        write_tokens(pk, pv, bt, 0, int(pos[0, 0]), tokens[:1], vals[:1], bs)
-        o = paged_decode(q[:1], pk, pv, bt, torch.tensor([bs], dtype=torch.int32,
-                                                         device=device), bs, scale)
-        ids.copy_(o[:, 0, 0, :1].argmax(dim=-1, keepdim=True).long())
-        pos.add_(1)
+        idx = gpos                                       # (1,) int64
+        blk = gbt_flat.index_select(0, idx // bs)        # (1,) int64
+        off = idx % bs                                   # (1,) int64
+        gpk.index_put_((blk, off), kseq.index_select(0, idx))
+        gpv.index_put_((blk, off), vseq.index_select(0, idx))
+        o = paged_decode(gq, gpk, gpv, gbt, gseq, bs, scale)
+        # 只为造一个确定性的"token"：取第 0 个头的输出做 argmax。
+        tok = o[:, 0, 0, :].argmax(dim=-1, keepdim=True).long()      # (1, 1)
+        gq.copy_(gemb.index_select(0, gids.view(-1)).reshape(1, hq, 1, d))
+        gids.copy_(tok)
+        gpos.add_(1)
+        gseq.add_(1)
 
-    for _ in range(3):
+    def reset_state():
+        gpos.fill_(bs)
+        gseq.fill_(bs)
+        gids.zero_()
+        gq.copy_(gemb[0].reshape(1, hq, 1, d))
+        # 把 bs 之后的追加区清零：两次运行的起点要**逐位相同**，
+        # 否则上一次运行写下的 KV 会漏进这一次的输入。
+        gpk.view(-1, hkv, d)[bs:].zero_()
+        gpv.view(-1, hkv, d)[bs:].zero_()
+
+    for _ in range(3):                       # 热身：Triton JIT 必须在捕获前完成
         step()
     torch.cuda.synchronize()
-    pos.zero_()
+    before = int(gpos[0])
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        step()
+        step()                               # 捕获期 kernel 不执行，状态不会前进
     torch.cuda.synchronize()
-    pos.zero_()
+    check("捕获期间 kernel 未执行（gpos 前后相同）",
+          int(gpos[0]) == before, f"gpos {before} → {int(gpos[0])}")
+
+    reset_state()
+    snap0 = gpk.view(-1, hkv, d)[bs:].clone()   # 追加区的起点
+    ctx0 = gpk[0].clone()                       # 块 0 = 只读上下文（位置 0..bs-1）
     eager = []
     for _ in range(args.steps):
         step()
-        eager.append(int(ids[0, 0]))
-    pos.zero_()
+        eager.append(int(gids[0, 0]))        # 捕获之外，允许同步
+    reset_state()
+    # 这条是上一版 FAIL 之后加的：先证明"两次运行的起点真的相同"，
+    # 再去比结果。否则 FAIL 到底是"图不忠实"还是"起点不同"，分不清。
+    check("重置后追加区逐位归零（两次起点相同）",
+          torch.equal(snap0, gpk.view(-1, hkv, d)[bs:]))
     graph = []
     for _ in range(args.steps):
         g.replay()
-        graph.append(int(ids[0, 0]))
-    check("图与 eager 逐位一致", eager == graph, f"{eager} vs {graph}")
+        graph.append(int(gids[0, 0]))
+    check("只读上下文区（块 0）全程未被写",
+          torch.equal(ctx0, gpk[0]))
+    # token 全相同会让这条检查失去分辨力，所以同时报"有多少个不同的 token"
+    n_uniq = len(set(eager))
+    check("图与 eager 逐位一致", eager == graph,
+          f"{eager} vs {graph} · 不同 token 数={n_uniq}")
+    if n_uniq <= 1:
+        warn("token 只有一种取值，这条一致性检查的分辨力很弱（换个 seed 或调大 --steps 再看）")
 
     # ------------------------------------------------------- 可选：真模型
     if args.model:
@@ -205,6 +314,37 @@ def main(argv=None) -> int:
         b = eng.decode([0], [a], [len(prompt)], [[0, 1, 2]])
         check("prefill/decode 能跑通", isinstance(a, int) and 0 in b,
               f"prefill→{a}, decode→{b}")
+
+        print("\n=== 8. 真模型 token 对比（vs HF 原路径，可选） ===")
+        # 上面那条只证明"没崩"。真正要证明的是：分页池 + 分页 kernel
+        # 算出来的 token 与 HF 原路径**逐位一致**。
+        # 参考实现故意不用 KV cache —— 每步把整段序列重算一遍，
+        # 最笨但最可信（不依赖 cache API 的版本差异）。
+        L, steps = len(prompt), 5
+        ref, cur = [], list(prompt)
+        # ⚠️ 参考路径必须先撤掉分页 patch，否则它自己也会走分页 kernel，
+        #   这条检查就退化成"分页 vs 分页"。unpatch 之后 `eng.model` 用的是
+        #   HF 原生 attention（DynamicCache 不走分页池）。
+        eng.unpatch()
+        try:
+            with torch.no_grad():
+                for _ in range(steps):
+                    o = eng.model(input_ids=torch.tensor([cur], device=eng.device),
+                                  use_cache=False)
+                    nxt = int(o.logits[0, -1, :].argmax())
+                    ref.append(nxt)
+                    cur.append(nxt)
+        finally:
+            eng.patch()       # 参考跑炸了也要把 patch 装回来
+
+        # 被测路径：一次 prefill + 逐步 decode（decode 走 max_rows 行，
+        # 其余行填草稿块 —— 这一步同时验证"填充行不污染真行"）。
+        nblocks = (L + steps + eng.block_size - 1) // eng.block_size + 1
+        blocks = list(range(nblocks))
+        got = [eng.prefill(0, prompt, 0, blocks)]
+        for i in range(1, steps):
+            got.append(eng.decode([0], [got[-1]], [L + i - 1], [blocks])[0])
+        check("真模型 token 与 HF 逐位一致", got == ref, f"{got} vs {ref}")
 
     print("\n" + "=" * 60)
     if FAILS:

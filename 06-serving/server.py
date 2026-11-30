@@ -5,9 +5,9 @@
   · 每来一个请求就 `runtime.submit()`，然后**异步**把 token 流出去
   · `/metrics` 直接吐 Prometheus 文本
 
-⚠️ 这个文件**没有在本机跑过**（沙箱里没有 fastapi/uvicorn，也没有 GPU）。
-   它的核心逻辑（令牌搬移、TTFT/ITL 记账、取消、超时）在 `_selftest_runtime.py`
-   里用 `FakeEngine` 跑过 10 个用例。
+⚠️ 这个文件在 WSL + RTX 5060 Laptop 上真跑过（`_w3_server.sh`）：流式 9 帧、非流式
+   6 token、`/metrics`、SIGTERM 优雅退出都验过。核心逻辑（令牌搬移、TTFT/ITL 记账、
+   取消、超时）另有 `_selftest_runtime.py` 的 12 个用例在 `FakeEngine` 上做回归。
 
 启动：
     python server.py --model ~/models/Qwen2.5-0.5B-Instruct \
@@ -29,13 +29,19 @@ import signal
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
+import calib_text
 import protocol
 from runtime import RuntimeConfig, ServingRuntime
 
 LOG = logging.getLogger("serving")
+
+# 流式接口的轮询间隔（秒）。`wait_tokens` 内部是 Condition.wait，不是忙轮询，
+# 所以 5 ms 的代价可以忽略；用 50 ms 时实测**首帧被自己延迟了 30–50 ms**
+#（非流式 TTFT 30.6 ms vs 流式 59.9 ms，差的就是这个轮询粒度）。
+POLL_S = 0.005
 
 
 # ---------------------------------------------------------------- 请求体解析
@@ -75,10 +81,25 @@ def create_app(engine, cfg: RuntimeConfig, *, model_name: str = "qwen") -> FastA
     app = FastAPI(title="toy llm serving", lifespan=lifespan)
     app.state.rt = rt
 
+    @app.get("/")
+    async def root():
+        # 浏览器直接打开会打 "/"，给它一句话指路；否则日志里全是 404，
+        # 看日志的人会以为服务没起好（第一次自测时确实发生了）。
+        return {"service": "p6 · 手写 LLM serving",
+                "endpoints": ["/healthz", "/metrics", "/v1/chat/completions",
+                              "/v1/completions", "/v1/stream"]}
+
+    @app.get("/favicon.ico")
+    async def favicon():
+        return Response(status_code=204)        # 免掉浏览器那条无意义的 404
+
     @app.get("/healthz")
     async def healthz():
+        # engine 字段是给容器/集群用的：同一个镜像既能起真引擎也能起桩引擎，
+        # 出问题时第一句话要能回答"这台机器上跑的到底是哪个"。
         return {"ok": True, "uptime_s": time.time() - app.state.t0,
-                "step": rt.n_steps}
+                "step": rt.n_steps, "engine": type(engine).__name__,
+                "running": rt.sched.n_running, "waiting": rt.sched.n_waiting}
 
     @app.get("/metrics")
     async def metrics():
@@ -108,23 +129,34 @@ def create_app(engine, cfg: RuntimeConfig, *, model_name: str = "qwen") -> FastA
             except Exception as exc:                   # noqa: BLE001
                 return JSONResponse(status_code=500,
                                     content=protocol.error_body(str(exc), "engine", rid))
-            text = engine.tokenizer.decode(h.consumed_text_ids(),
-                                           skip_special_tokens=True)
+            # wait_done 成功返回时已把游标推到底（剩下的 token 都交给调用方了），
+            # 所以这里取全量即可；不要再手动改 h.n_consumed，那会把
+            # "谁负责推进游标"变成两处逻辑。
+            gen_ids = h.generated_ids()
+            text = engine.tokenizer.decode(gen_ids, skip_special_tokens=True)
             return JSONResponse(protocol.chat_response(
                 model=model_name, rid=rid, created=created, text=text,
-                prompt_tokens=h.n_prompt, completion_tokens=h.n_consumed,
-                finish_reason=protocol.to_openai_finish(h.finish_reason)))
+                prompt_tokens=h.n_prompt, completion_tokens=len(gen_ids),
+                finish_reason=protocol.to_openai_finish(h.finish_reason),
+                timings={"ttft_ms": round(h.ttft_ms, 3),
+                         "e2e_ms": round(h.e2e_ms, 3),
+                         "itl_ms": round(h.itl_ms, 3),
+                         "queue_ms": round(h.queue_ms, 3)}))
 
         async def gen():
             keepalive_s = 5.0
             deadline = time.perf_counter() + keepalive_s
             try:
                 while True:
-                    rt.wait_tokens(h, 0.05)
-                    new = h.take_new()
+                    # ⚠️ 必须用 wait_tokens 的**返回值**，不能再调 h.take_new()。
+                    #   wait_tokens 已经把游标推到末尾（它就是"取数入口"），
+                    #   再 take_new() 只会拿到空列表 —— 表现为流式接口一个
+                    #   token 都不吐、直接发 finish_reason，而 /metrics 里
+                    #   步数照常涨（引擎确实在跑，只是没人把 token 送出去）。
+                    new, _done = rt.wait_tokens(h, POLL_S)
                     if new:
-                        ids = list(new)
-                        text = engine.tokenizer.decode(ids, skip_special_tokens=True)
+                        text = engine.tokenizer.decode(list(new),
+                                                       skip_special_tokens=True)
                         yield protocol.sse(protocol.chat_chunk(
                             model=model_name, rid=rid, created=created, text=text))
                         deadline = time.perf_counter() + keepalive_s
@@ -167,7 +199,7 @@ def create_app(engine, cfg: RuntimeConfig, *, model_name: str = "qwen") -> FastA
             deadline = time.perf_counter() + 5.0
             try:
                 while True:
-                    fresh, done = rt.wait_tokens(h, 0.05)
+                    fresh, done = rt.wait_tokens(h, POLL_S)
                     if fresh:
                         yield protocol.sse({"rid": h.rid, "delta": {
                             "token_ids": list(fresh)}})
@@ -217,20 +249,52 @@ def create_app(engine, cfg: RuntimeConfig, *, model_name: str = "qwen") -> FastA
 
 
 def build_engine(args):
+    if args.engine == "fake":
+        from run_bench import FakeEngine
+        return FakeEngine(step_ms=args.fake_step_ms)
     from engine import PagedEngine
     eng = PagedEngine(args.model, num_blocks=args.num_blocks,
                       block_size=args.block_size, max_rows=args.max_running,
                       kv_dtype=args.kv_dtype)
     if args.kv_dtype == "int8":
-        eng.calibrate(eng.tokenizer(args.calib_prompt)["input_ids"])
+        eng.calibrate(eng.tokenizer(args.calib_prompt)["input_ids"],
+                      margin=args.calib_margin)
     if args.graph:
         eng.capture()
     return eng
 
 
+def warmup(engine, cfg: RuntimeConfig, *, n_new: int = 2) -> float:
+    """起 HTTP 之前把一次性开销打热，返回耗时（ms）。
+
+    为什么必须有这一步：进程内**第一次** forward 要付三笔一次性账——cuBLAS/cuDNN
+    的算法启发式、Triton kernel 的首次加载（编译缓存命中也要几十毫秒）、以及
+    PyTorch 的 CUDA context 懒初始化。这些都不属于任何一条请求，但如果不预热，
+    它们会整笔摊到**第一个真实用户的 TTFT** 上（实测 30 token 的 prompt TTFT
+    388 ms，而 prefill 本身只要约 26 ms）。
+
+    用**一次性 runtime**（独立 Allocator）跑，这样正式 runtime 的 `/metrics` 里
+    不会多出一个 2 token 的假请求；引擎的 KV 池被写过不影响后续——每一行写入都会
+    整体重设块表。
+    """
+    rt = ServingRuntime(engine, cfg)
+    ids = [int(x) for x in engine.tokenizer("你好", add_special_tokens=False)["input_ids"]]
+    if not ids:
+        ids = [1]
+    t0 = time.perf_counter()
+    h = rt.submit(ids, max_new=n_new)
+    rt.run_until_idle()
+    rt.wait_done(h, 120.0)
+    return (time.perf_counter() - t0) * 1000.0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="toy LLM serving（分页 KV + 连续批处理）")
-    ap.add_argument("--model", required=True, help="本地 HF 目录")
+    ap.add_argument("--engine", choices=("real", "fake"), default="real",
+                    help="fake = 不碰 GPU 的桩引擎，用来在无显卡机器上验 HTTP/SSE/调度")
+    ap.add_argument("--fake-step-ms", type=float, default=6.0,
+                    help="--engine fake 时每个 decode 步的模拟耗时")
+    ap.add_argument("--model", default=None, help="本地 HF 目录（--engine fake 时可省）")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--num-blocks", type=int, default=2048, help="KV 物理块数")
@@ -243,11 +307,20 @@ def main(argv=None) -> int:
     ap.add_argument("--policy", choices=("fcfs", "short_first"), default="fcfs")
     ap.add_argument("--graph", action="store_true", help="捕获 decode CUDA Graph")
     ap.add_argument("--kv-dtype", choices=("fp16", "int8"), default="fp16")
-    ap.add_argument("--calib-prompt", default="请用一句话介绍你自己。")
+    ap.add_argument("--calib-prompt", default=calib_text.CALIB_LONG,
+                    help="int8 KV 的标定样本（默认约 200 token；短样本会让 per-channel 低估）")
+    ap.add_argument("--calib-margin", type=float, default=1.0,
+                    help="scale 安全系数（≥1，短样本时可抬到 1.2–1.5 兜底）")
     ap.add_argument("--no-prefix-cache", action="store_true")
+    ap.add_argument("--no-warmup", action="store_true",
+                    help="跳过启动预热（只在你确定要测冷启动时用）")
     ap.add_argument("--timeout-s", type=float, default=300.0)
     ap.add_argument("--log-level", default="info")
     args = ap.parse_args(argv)
+    if args.engine == "real" and not args.model:
+        ap.error("--engine real 时必须给 --model")
+    if args.engine == "fake" and args.kv_dtype == "int8":
+        ap.error("--engine fake 不支持 --kv-dtype int8（没有 KV 池可量化）")
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -261,6 +334,12 @@ def main(argv=None) -> int:
                         eos_token=getattr(eng.tokenizer, "eos_token_id", None),
                         request_timeout_s=args.timeout_s)
     cfg.check()
+    if not args.no_warmup:
+        try:
+            ms = warmup(eng, cfg)
+            LOG.info("预热完成 %.1f ms（这笔开销本来会摊到第一个请求的 TTFT 上）", ms)
+        except Exception as exc:                       # noqa: BLE001
+            LOG.warning("预热失败（不影响服务，但第一个请求会更慢）：%r", exc)
     app = create_app(eng, cfg)
 
     import uvicorn

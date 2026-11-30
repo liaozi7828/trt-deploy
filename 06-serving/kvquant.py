@@ -59,9 +59,24 @@ def density_gain(dtype_bytes_from: int, dtype_bytes_to: int) -> float:
 class KvQuantConfig:
     """量化参数 + 标定结果。
 
-    标定策略：**跑一条真实 prompt，取该层该张量 KV 的最大绝对值**。
+    标定策略：**跑一条真实 prompt，取该层 KV 的最大绝对值**。
     这是"在线标定"，优点是零额外成本，缺点是只看到一条样本的分布 ——
     所以必须报"截断率"（`clipped_ratio`），不为 0 就说明 scale 估小了。
+
+    粒度：**K 和 V 都是每头每通道**（每层 `hkv × head_dim` 个 scale）。
+    这本来被我设计成"K 细、V 粗"的不对称结构，理由是"V 没有离群通道"——
+    **实测把这个假设否掉了**：同一批真实 KV 上，V 用 per-layer 的往返误差
+    1.21–1.73%，改成 per-channel 立刻降到 0.40%（`_w18_iso.py` 会同时打印
+    两个数）。既然 buy 得到、而且对称后 kernel 少一个特例，就都做细。
+
+    为什么粒度这么重要：`scale = absmax/127`，只要某一维有离群值，
+    该维的量化步长就被撑大，正常值只剩几个量化格。本项目 L8 的 |K|max = 223、
+    典型值 ~10 —— per-layer 标量时步长 1.75，attention 输出误差 17%，
+    整句生成退化成「。。。。」；per-channel 后降到 1% 量级。
+
+    `calibrate()` 只接受 `list[list[float]]`（每层一个 `hkv*head_dim` 长度
+    的列表）。粗粒度的实现已被删除，而不是留一个开关 —— 留开关的结果是
+    某天有人顺手打开它，然后拿到一份"能跑但答案不对"的引擎。
     """
 
     def __init__(self, dtype: str = "fp16", scale_floor: float = 1e-6) -> None:
@@ -69,8 +84,10 @@ class KvQuantConfig:
             raise ValueError(f"dtype 只支持 fp16/int8，收到 {dtype!r}")
         self.dtype = dtype
         self.scale_floor = scale_floor
-        self.k_scale: list[float] = []
-        self.v_scale: list[float] = []
+        self.k_scale: list[list[float]] = []
+        self.v_scale: list[list[float]] = []
+        self.channels = 0                # 每层多少个 scale（hkv*head_dim）
+        self.margin = 1.0
         self.clipped_ratio = 0.0
         self.calibrated = False
 
@@ -78,18 +95,51 @@ class KvQuantConfig:
     def dtype_bytes(self) -> int:
         return 1 if self.dtype == "int8" else 2
 
-    def calibrate(self, k_absmax: list[float], v_absmax: list[float],
-                  clipped_ratio: float = 0.0) -> None:
+    @property
+    def granularity(self) -> str:
+        return "fp16" if self.dtype != "int8" else f"k/v 都是 per-channel({self.channels})"
+
+    def calibrate(self, k_absmax, v_absmax, clipped_ratio: float = 0.0,
+                  margin: float = 1.0) -> None:
+        if margin < 1.0:
+            raise ValueError(f"margin 必须 ≥ 1.0（收到 {margin}）：小于 1 会让 scale 更小、截断更多")
         if len(k_absmax) != len(v_absmax):
             raise ValueError(
                 f"k/v 的层数不一致：{len(k_absmax)} vs {len(v_absmax)}")
         if not k_absmax:
             raise ValueError("标定数据为空：至少要有一层")
+        for name, arr in (("k_absmax", k_absmax), ("v_absmax", v_absmax)):
+            bad = [i for i, x in enumerate(arr) if not isinstance(x, (list, tuple))]
+            if bad:
+                raise ValueError(
+                    f"{name} 必须是每层一个列表（per-channel），第 {bad[:3]} 层收到标量；"
+                    "粗粒度已移除")
+            widths = {len(x) for x in arr}
+            if len(widths) != 1:
+                raise ValueError(f"{name} 各层的通道数不一致：{sorted(widths)}")
+        if len({len(x) for x in k_absmax}) != len({len(x) for x in v_absmax}):
+            raise ValueError("k/v 的通道数不一致")
+        self.channels = len(k_absmax[0])
+        self.margin = float(margin)
         # /127 而不是 /128：int8 对称量化的范围是 [-127, 127]
-        self.k_scale = [max(m / 127.0, self.scale_floor) for m in k_absmax]
-        self.v_scale = [max(m / 127.0, self.scale_floor) for m in v_absmax]
+        self.k_scale = [[max(float(m) * margin / 127.0, self.scale_floor)
+                         for m in row] for row in k_absmax]
+        self.v_scale = [[max(float(m) * margin / 127.0, self.scale_floor)
+                         for m in row] for row in v_absmax]
         self.clipped_ratio = float(clipped_ratio)
         self.calibrated = True
+
+    def k_scale_flat(self, layer: int) -> list[float]:
+        """某一层的 K scale，摊平成一维列表（长度 = hkv*head_dim）。"""
+        if not 0 <= layer < len(self.k_scale):
+            raise IndexError(f"层号 {layer} 越界（共 {len(self.k_scale)} 层）")
+        return [float(x) for x in self.k_scale[layer]]
+
+    def v_scale_flat(self, layer: int) -> list[float]:
+        """某一层的 V scale，摊平成一维列表（长度 = hkv*head_dim）。"""
+        if not 0 <= layer < len(self.v_scale):
+            raise IndexError(f"层号 {layer} 越界（共 {len(self.v_scale)} 层）")
+        return [float(x) for x in self.v_scale[layer]]
 
     def describe(self, n_layer: int, n_kv_heads: int, head_dim: int) -> str:
         base = kv_bytes_per_token(n_layer, n_kv_heads, head_dim, 2)
@@ -100,8 +150,14 @@ class KvQuantConfig:
             if not self.calibrated:
                 s += " · ⚠️ 未标定"
             else:
-                s += (f" · k_scale 中位 {_median(self.k_scale):.3e} · "
-                      f"截断率 {self.clipped_ratio * 100:.4f}%")
+                flat: list[float] = []
+                for i in range(len(self.k_scale)):
+                    flat.extend(self.k_scale_flat(i))
+                s += (f" · 粒度 {self.granularity} · k_scale 中位 "
+                      f"{_median(flat):.3e} · 截断率 "
+                      f"{self.clipped_ratio * 100:.4f}%")
+                if self.margin != 1.0:
+                    s += f" · 安全系数 ×{self.margin:g}"
                 if self.clipped_ratio > 1e-4:
                     s += " ⚠️ 截断率偏高，scale 可能估小了（掉点会很明显）"
         return s

@@ -95,6 +95,7 @@ class Handle:
     t_done: float = 0.0
     last_token_t: float = 0.0
     tok_times: list[float] = field(default_factory=list)
+    t_admit: float = 0.0
 
     @property
     def itl_ms(self) -> float:
@@ -115,15 +116,29 @@ class Handle:
         return (self.t_done - self.t_submit) * 1000.0 if self.t_done else 0.0
 
     @property
+    def queue_ms(self) -> float:
+        """排队时长（提交 → 被调度器收进 running）。
+
+        没被准入（还在等）时返回 -1，调用方不要把它当 0 用：0 表示"确实没排队"，
+        -1 表示"还没排完"，混起来会把队列压力看成 0。
+        """
+        if not self.t_admit:
+            return -1.0
+        return max(0.0, (self.t_admit - self.t_submit) * 1000.0)
+
+    @property
     def n_prompt(self) -> int:
         """prompt 的 token 数（HTTP 层报 usage 用）。"""
         return self.prompt_len
 
     def take_new(self) -> list[int]:
-        """取走"已同步但还没被消费"的 token（流式转发用）。
+        """取走"已同步但还没被消费"的 token（**非阻塞**，同时推进 `n_consumed`）。
 
-        这是客户端唯一的取数入口：它同时推进 `n_consumed`，
-        所以同一个 token 不会被两个 SSE 帧重复发出去。
+        ⚠️ 它和 `ServingRuntime.wait_tokens` 共享同一个游标，**只能二选一**：
+        `wait_tokens` 自己就会推进 `n_consumed`，之后紧跟一个 `take_new()`
+        只会拿到空列表——流式接口曾因此一个 token 都不吐（引擎照常在跑，
+        `/metrics` 的步数也在涨，但发出去的只有 finish_reason）。
+        流式用 `wait_tokens` 的返回值；非流式用 `generated_ids()`。
         """
         if self.n_consumed >= self.n_synced:
             return []
@@ -131,8 +146,21 @@ class Handle:
         self.n_consumed = self.n_synced
         return out
 
+    def generated_ids(self) -> list[int]:
+        """已生成的全部 token（不管游标在哪）。非流式接口用它最省心。
+
+        注意：`wait_done` 成功返回时**已经把游标推到底**（它会一次性把剩余
+        token 全交给客户端），所以这里和 `consumed_text_ids()` 的内容等价；
+        用这个只是因为"我要全部结果"这个意图更直白，不依赖游标状态。
+        """
+        return list(self.tokens)
+
     def consumed_text_ids(self) -> list[int]:
-        """已经发出去的 token（非流式接口一次性取全部）。"""
+        """已经被客户端取走的 token（游标之前的部分）。
+
+        流式下它等于"已经发出去的"；非流式下 `wait_done` 已把游标推到底，
+        所以它等于全部生成结果。**不要**在这种语义下用它做"还没发"的判断。
+        """
         return list(self.tokens[:self.n_consumed])
 
 
@@ -167,6 +195,20 @@ class ServingRuntime:
             "serving_kv_shared_blocks", "被多个请求共享的 KV 块数（CoW 池）")
         self._h_step = self.metrics.histogram(
             "serving_step_ms", "引擎单步耗时")
+        # 步数用 counter（只增）：吞吐 = token/s 要靠 rate(serving_steps_total) 乘以
+        # 每步 token 数算，histogram 的 _count 虽然也在涨，但含义是"被观测的样本数"，
+        # 空转步不进 histogram，用它算吞吐会偏。
+        self._c_steps = self.metrics.counter(
+            "serving_steps_total", "调度步数（含空转步）")
+        # 前缀命中率是 KV 缓存唯一值得盯的指标：它决定 prefill 摊到每 token 的成本。
+        # 用 counter（只增）而不是 gauge，才能在 Prometheus 里 rate() 出"每秒省下多少
+        # prefll token"；值从调度器取，调度器保证单调。
+        self._c_prefix_hit = self.metrics.counter(
+            "serving_prefix_hit_tokens_total", "前缀缓存命中的 prompt token 数")
+        self._g_kv_ratio = self.metrics.gauge(
+            "serving_kv_usage_ratio", "KV 块占用率（0–1）")
+        self._g_cow = self.metrics.gauge(
+            "serving_kv_cow_total", "共享块写时复制（CoW）的累计次数")
         self._c_status = {k: self.metrics.counter(
             "serving_requests_total", f"请求计数（status={k}）")
             for k in ("ok", "cancelled", "timeout", "rejected", "failed")}
@@ -179,6 +221,7 @@ class ServingRuntime:
         self._thread: threading.Thread | None = None
         self.n_steps = 0
         self.engine_ms_total = 0.0
+        self.last_plan = None                # 最近一步的 StepPlan（诊断用）
 
     # ------------------------------------------------------------- 提交
     def submit(self, prompt: list[int], max_new: int | None = None,
@@ -216,7 +259,9 @@ class ServingRuntime:
             if self.cfg.request_timeout_s > 0:
                 self.sched.reap_timeouts(now, self.cfg.request_timeout_s)
             plan = self.sched.step(self.engine, now=now)
+            self.last_plan = plan            # 调试/诊断用：最近一步到底做了什么
             self.n_steps += 1
+            self._c_steps.inc()
             busy = not plan.is_empty()
             self._sync_all(time.perf_counter())
             self._publish_gauges()
@@ -235,6 +280,8 @@ class ServingRuntime:
             req = self._reqs.get(rid)
             if req is None:
                 continue
+            if req.t_admit and not h.t_admit:
+                h.t_admit = req.t_admit        # 排队时长只在这一刻之后才有意义
             fresh = req.out_tokens[h.n_synced:]
             if fresh:
                 h.n_synced = len(req.out_tokens)
@@ -287,6 +334,10 @@ class ServingRuntime:
         self._g_used_blocks.set(s.used_blocks)
         self._g_free_blocks.set(self.cfg.num_blocks - s.used_blocks)
         self._g_shared_blocks.set(s.shared_blocks)
+        self._g_kv_ratio.set(s.used_blocks / max(1, self.cfg.num_blocks))
+        self._g_cow.set(s.n_cow)
+        # 计数器不能用 inc()：这里是"从真值同步"，重复发布不能重复累加。
+        self._c_prefix_hit.value = self.sched.n_prefix_hit_tokens
 
     # --------------------------------------------------------- 等待/取消
     def wait_tokens(self, h: Handle, timeout: float | None = None
@@ -313,6 +364,8 @@ class ServingRuntime:
 
         单独写一个而不是让调用方循环 `wait_tokens`，是因为"非流式"关心的是
         `done` 而不是"有没有新 token"——混用会让 token 被提前消费掉。
+        成功返回时**会把游标推到底**（见函数末尾），也就是"剩下的 token 全交给
+        调用方了"，这样非流式接口不会留下没人取的 token。
         """
         deadline = None if timeout is None else time.perf_counter() + timeout
         with self._cond:
@@ -428,6 +481,9 @@ class ServingRuntime:
 
     def metrics_text(self) -> str:
         with self._cond:
+            # 抓取瞬间也要刷新 gauge：两次 step 之间的排队数/占用率变了就得反映出来，
+            # 否则 Prometheus 上看到的是"上一个 step 结束时"的快照，排队会显得凭空消失。
+            self._publish_gauges()
             return self.metrics.render()
 
 

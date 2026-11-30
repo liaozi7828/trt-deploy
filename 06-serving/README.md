@@ -1,44 +1,82 @@
 > ← [返回主页](../README.md)　·　**项目⑥ LLM Serving 系统** ｜ [01](../01-resnet50-trt/README.md) · [02](../02-yolov8-trt/README.md) · [03](../03-gpt-trt/README.md) · [04](../04-bev-ops/README.md) · [05](../05-llm-serving/README.md) · [06](README.md)
 
-# p6 · LLM serving 最小系统（手工实现，不依赖 vLLM）
+# p6 · 手写 LLM serving（分页 KV + 连续批处理 + CUDA Graph + int8 KV）
 
-把 p5 里那些"离线 benchmark 脚本"变成**一个有 HTTP 接口、有调度器、有指标、能容器化的服务**。
-八个缺口（见 `README` 末尾的表）全部落在这里。
+把 p5 里那些"离线 benchmark 脚本"做成**一个有 HTTP 接口、有调度器、有指标、能容器化的服务**。
+八个缺口（下文第 6 节）全部落在这里。
 
-主模型：`Qwen2.5-0.5B-Instruct`（494 M 参数，fp16 权重 942 MB，12 KB KV/token）。
-硬件：RTX 5060 Laptop 8 GB（26 SM，实测带宽 334 GB/s、fp16 算力 75 TFLOPS）。
-
----
-
-## 1. 先说清楚哪些验过、哪些没验过
-
-这张表是本文档最重要的部分。**没有 GPU 的机器上也能跑的部分，我是真跑过的；需要 GPU 的部分，代码写了但没在这台机器上跑过。**
-
-| 模块 | 依赖 | 状态 | 怎么验的 |
-| --- | --- | --- | --- |
-| `blocks.py` 块分配器（refcount / CoW / 前缀缓存） | 无 | ✅ 验过 | `_selftest.py` 10 例，含"块被二次发出导致缓存失效"这条脏数据 bug |
-| `sched.py` 调度器（continuous + chunked + 抢占） | 无 | ✅ 验过 | 同上：14 步完成、每步 ≤64 token、抢占 3 次后输出与不抢占**逐 token 一致** |
-| `stats.py` / `workload.py` / `protocol.py` / `kvquant.py` | 无 | ✅ 验过 | `_selftest.py` + `_selftest_runtime.py` |
-| `runtime.py` 生命周期（提交/超时/取消/记账/线程） | 无 | ✅ 验过 | `_selftest_runtime.py` 10 例，含 SSE 逐字节分帧、EOS 摘除、引擎抛异常不卡死 |
-| `run_bench.py --engine fake` | 无 | ✅ 跑过 | 见第 4 节的表（fake 引擎：prefill 20 ms + 0.06 ms/token，decode 6 ms/步） |
-| `paged_attn.py` Triton 分页 attention | triton + GPU | ⚠️ 未在本机跑 | `_selftest_kernel.py` 六个用例写好了，要在 WSL 里跑 |
-| `engine.py` Qwen2.5 + 分页池 + CUDA Graph | torch + GPU | ⚠️ 未在本机跑 | 同上 |
-| `server.py` FastAPI + SSE | fastapi | ⚠️ 未在本机跑 | 路由与参数用 `ast` 静态核对过；真跑要 `run_server.sh` |
-
-**为什么敢这么分**：调度器、分配器、生命周期是"错了会静默给出错结果"的地方，所以全部抽成零依赖模块在这里真跑；kernel 和模型封装是"错了会崩/会数值偏"的地方，留给 GPU 那台机器，并附带能一次跑完的自检脚本。
+- 模型：`Qwen2.5-0.5B-Instruct`（494 M 参数，fp16 权重 942 MB，12 KB KV/token）
+- 硬件：RTX 5060 Laptop 8 GB（26 SM，实测带宽 334 GB/s、fp16 算力 75 TFLOPS）
+- 环境：Python 3.14.4 · torch 2.11.0+cu128 · triton 3.6.0 · fastapi 0.165.0
 
 ---
 
-## 2. 一条命令起服务
+## 1. 这份代码验到什么程度
+
+**下面每一行的"结果"都是我在这台机器上真跑出来的数字，命令在第 8 节可以逐条复现。**
+没有跑过的部分（GPU 镜像构建）在 1.3 里单独标出来，不混在"通过"里。
+
+### 1.1 不需要 GPU 的部分（任何机器可复现）
+
+| 模块 | 怎么验的 | 结果 |
+| --- | --- | --- |
+| `blocks.py` 块分配器（refcount / free list / CoW / 链式哈希前缀缓存） | `_selftest.py` | 10/10 例通过，含"块被二次发出导致缓存失效"这条脏数据 bug |
+| `sched.py` 调度器（准入 / chunked prefill / 抢占 / beam fork） | `_selftest.py` | 14 步收敛、每步 ≤64 token、抢占 3 次后输出与不抢占**逐 token 一致** |
+| `runtime.py` 生命周期（提交/超时/取消/记账/驱动线程） | `_selftest_runtime.py` | 12/12 例：SSE 逐字节分帧、EOS 摘除、取消、超时、引擎抛异常不卡死 |
+| `stats.py` / `workload.py` / `protocol.py` / `kvquant.py` | `_selftest.py` + `_selftest_runtime.py` | 分位数、Poisson 到达、SSE 帧格式、KV 显存账全部有断言 |
+| HTTP 层（流式 / 非流式 / 指标 / 优雅退出 / 参数校验） | `_w24_fake_server.sh`（桩引擎，无 GPU） | 15 项断言全过（见 1.2） |
+| **容器本身**（构建 / 非 root / HEALTHCHECK / 端口映射 / SSE / 指标 / SIGTERM） | `_w26_docker_fake.sh`（`Dockerfile.fake`，不含 torch） | **17 项断言全过**，镜像 54.2 MB |
+| 交付前静态接线检查 | `_w23_check.py` | 17 项：语法 + "关键分支存在"（防止代码写了但进不去） |
+
+### 1.2 HTTP 层逐项（`bash _w24_fake_server.sh`，桩引擎每步 3 ms）
+
+```
+✅ /healthz 报 ok                        ✅ 带 timings.ttft_ms / itl_ms / queue_ms
+✅ /healthz 里能看出跑的是哪个引擎        ✅ 流式帧是 chat.completion.chunk
+✅ 返回 assistant 消息                   ✅ 以 data: [DONE] 收尾（实测 4 帧）
+✅ /v1/stream 吐 token_ids               ✅ /metrics 有 ttft/itl 分位（单位秒）
+✅ 有前缀命中计数器                      ✅ 有 KV 占用率
+✅ 空 prompt 返回 400                    ✅ SIGTERM 后 6 秒内退出
+```
+
+### 1.3 需要 GPU 的部分（三个自检脚本，`bash _w14_regress.sh` 一次跑完）
+
+`_selftest_kernel.py` 八节全过，关键值：
+
+| 检查 | 结果 |
+| --- | --- |
+| 块表可置换 / 行独立 / 写入位置正确 | 通过（`max|diff| = 0`） |
+| 分页 decode kernel vs `gather_sdpa` | `rel = 8.626e-04` |
+| vs 朴素 Python 循环（第二参照实现） | `rel = 9.057e-04` |
+| q 为 3 维时的便利写法 | 与 2 维结果一致 |
+| **prefill 不偷看未来**（定义级不变量：`v[t]=t` 时输出必 ≤ t） | 越界 0 项 |
+| int8：量化往返 K / V | `6.341e-03` / `6.452e-03`，截断率 0 |
+| int8 kernel vs fp16 kernel | `rel = 8.711e-03` |
+| 标量 scale 被 `TypeError` 拦下 | 通过（防止悄悄退回粗粒度） |
+| CUDA Graph：捕获期 kernel 未执行 / 重置后归零 / 只读区不被写 | 通过 |
+| 图 vs eager 输出 | **逐位一致** |
+| 真模型 5 token vs HF 原路径 | **逐位一致** `[49434, 239, 101909, 15469, 110498]` |
+
+**没验过的一件事**：`Dockerfile`（真 GPU 镜像）没能在本机**构建完** —— Docker Hub 拉取速度只有
+约 65 KB/s，torch 那一层 1 GB 以上（换阿里云源后 pip 快了，但镜像层的下载仍然很慢）。所以
+"GPU 容器能起来"这句话这里**不写**。
+
+能验的部分我换了个办法验到底：`Dockerfile.fake`（不含 torch，跑桩引擎）在 `_w26_docker_fake.sh`
+里走了完整一遍 —— 构建成功、构建期自检真的执行、容器内 uid=10001、`HEALTHCHECK` 变 `healthy`、
+端口映射通、非流式/流式/指标/参数校验全通、`docker stop` 退出码 0（uvicorn 收到 SIGTERM 后
+`Application shutdown complete`）。这说明**镜像外壳本身是对的**，真镜像与它只差"多装一个 torch"。
+GPU 启动命令在 2.2，缺什么用 `_w21_docker_probe.sh` 自查。
+
+---
+
+## 2. 起服务
+
+### 2.1 裸机（推荐，本机已验）
 
 ```bash
-# 有 Docker：模型从宿主机挂进去，镜像里不放权重
-MODEL_DIR=$HOME/models/Qwen2.5-0.5B-Instruct docker compose up
+M=~/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae55*
+~/.venvs/torch/bin/python server.py --model $M --port 8000 --graph
 
-# 无 Docker
-bash run_server.sh                      # 默认 $HOME/models/Qwen2.5-0.5B-Instruct
-
-# 起来之后
 curl -s localhost:8000/healthz
 curl -sN localhost:8000/v1/chat/completions -H 'content-type: application/json' -d '{
   "model":"qwen","stream":true,
@@ -46,9 +84,33 @@ curl -sN localhost:8000/v1/chat/completions -H 'content-type: application/json' 
   "max_tokens":32}'
 ```
 
-`/v1/chat/completions` 是 OpenAI 兼容面（流式 SSE / 非流式都支持）；
-`/v1/stream` 是**压测专用**接口，收发裸 token id、绕开 tokenizer —— 压测时 tokenizer
-的开销不该混进调度器的延迟里。`/metrics` 是 Prometheus 文本格式，手写渲染，不依赖任何库。
+`/v1/chat/completions` 是 OpenAI 兼容面（流式 SSE / 非流式）；`/v1/stream` 是**压测专用**接口，
+收发裸 token id、绕开 tokenizer；`/metrics` 是手写的 Prometheus 文本。
+
+### 2.2 容器
+
+```bash
+# 已验（本机真跑过，17 项断言）：一条命令把构建 + 起容器 + 全套 HTTP 检查跑完
+bash _w26_docker_fake.sh
+
+# 手工做同样的事：
+docker build -f Dockerfile.fake -t p6-serving:fake \
+  --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ .   # 国内加这句，否则 65 KB/s
+docker run --rm -p 8000:8000 p6-serving:fake
+curl -s localhost:8000/healthz          # {"ok":true,...,"engine":"FakeEngine",...}
+
+# 真 GPU（需要宿主装 nvidia-container-toolkit；本机没装，故未验）
+bash _w21_docker_probe.sh               # 先自查缺什么
+docker build -t p6-serving:0.1 --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ .
+MODEL_DIR=~/models/Qwen2.5-0.5B-Instruct docker compose up
+```
+
+两个镜像都**不装 curl**（`HEALTHCHECK` 用容器自带的 python 发请求）：本机实测 apt 装
+`curl + ca-certificates` 要 **281 秒**，比装全部 Python 依赖还久。
+PIP 源用 `ARG` 而不是 `ENV` —— 否则镜像会把"某个地区镜像"永远记在身上。
+
+`_w21_docker_probe.sh` 在本机的输出是：`Runtimes: runc`（没有 nvidia）、`未安装 nvidia-ctk`。
+这两件事装好之前，`--gpus all` 会报 `could not select device driver`，和代码无关。
 
 ---
 
@@ -56,143 +118,219 @@ curl -sN localhost:8000/v1/chat/completions -H 'content-type: application/json' 
 
 ```
 HTTP POST /v1/chat/completions
-   │  server.py：JSON → prompt ids（走 chat template）
+   │  server.py：JSON → prompt ids（走 chat template，没有就退化拼接）
    ▼
-ServingRuntime.submit() ──► Scheduler.submit()      排队（FCFS 或 short_first）
-   │                          │
-   │                          ├─ 准入：块够不够？够就 alloc，不够就拒绝（不会抢正在跑的）
+ServingRuntime.submit() ──► Scheduler.submit()      排队（fcfs / short_first）
+   │                          ├─ 准入：块够就 alloc，不够就拒绝（不抢正在跑的）
    │                          └─ 前缀命中：BlockAllocator.match_prefix() → 省掉整块 prefill
    ▼
 驱动线程 while True:  step_once()
-   │   ├─ drain_copies()        把上一步 CoW 的拷贝真正落到显存
-   │   ├─ reap_timeouts()       超时的请求踢掉、块归还
+   │   ├─ drain_copies()        把上一步 CoW 的拷贝真正落显存
+   │   ├─ reap_timeouts()       超时请求踢掉、块归还
    │   ├─ Scheduler.step()      决定这一步喂谁、喂几个 token
    │   ├─ PagedEngine.decode()  一次 forward（可选：整步 CUDA Graph 重放）
+   │   ├─ commit_prefix_incremental()  新写满的块立刻进哈希表（并发命中靠它）
    │   └─ _sync_all()           搬 token、记 TTFT/ITL/E2E、更新 gauge
    ▼
 Handle.tokens ──► SSE 帧 ──► 客户端
 ```
 
-三个刻意的设计选择，和 vLLM 的差别都在这里：
+三个刻意的设计选择（和 vLLM 的差别都在这里）：
 
-1. **准入不为抢占腾地方**。为准入去抢别人，会演变成"新来的抢 A、A 又抢回来"的抖动，
-   一步也推进不了（第一版就掉进这个坑，`_selftest.py` 里那条 14 步不收敛的用例抓住了它）。
-   抢占只发生在"已经在跑的一批需要更多块"时。
-2. **抢占一律 recompute**，不做 swap。swap 要额外的 CPU↔GPU 拷贝和一块宿主机内存池，
-   在 8 GB 单卡上省不下什么，反而多一条出错路径。
-3. **decode 永远按 `max_rows` 行算**。CUDA Graph 的 batch 维在捕获时定死，所以
-   空槽位要填：填的不是真实请求的块，而是一个专门的 **草稿块**（`scratch_block = num_blocks`），
-   `seq=1`。否则填充行会写进别人的 KV，或者让 `l_i = 0` 除零。
+1. **准入不为抢占腾地方**。为准入去抢别人会演变成"新来的抢 A、A 又抢回来"的抖动，
+   一步也推进不了。抢占只发生在"已在跑的批需要更多块"时。`_selftest.py` 里那条
+   "14 步不收敛"的用例就是为了钉住这一点。
+2. **抢占一律 recompute**，不做 swap：swap 要多一份 CPU↔GPU 拷贝和宿主内存池，
+   8 GB 单卡上省不下什么，却多一条出错路径。
+3. **decode 永远按 `max_rows` 行算**。图的 batch 维在捕获时定死，空槽位填**草稿块**
+   （`scratch_block = num_blocks`，`seq=1`），否则填充行会写进别人的 KV 或除零。
 
 ---
 
-## 4. 实测（fake 引擎，无 GPU 也能复现）
+## 4. 实测
 
-`python run_bench.py --engine fake --qps 1,4,16,64 --requests 40 --out bench_fake.json`
+### 4.1 decode 一步：eager/graph × 1 行/16 行（`_w25_rows.py`，同进程）
 
-| qps | 完成 | 拒绝 | tok/s | TTFT p50 | TTFT p99 | ITL p50 | E2E p99 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 40/40 | 0 | 63.0 | 30.1 | 43.0 | 6.45 | 1342.3 |
-| 4 | 40/40 | 0 | 238.0 | 33.5 | 61.8 | 6.46 | 1476.9 |
-| 16 | 40/40 | 0 | 775.6 | 34.0 | 61.6 | 6.56 | 1985.0 |
-| 64 | 40/40 | 0 | 1015.5 | **412.3** | **1356.8** | 6.59 | 2377.7 |
+|  | 1 行 | 16 行 |
+| --- | --- | --- |
+| eager | **21.152 ms** | 25.584 ms |
+| CUDA Graph | **6.617 ms** | 9.411 ms |
 
-读法：吞吐在 qps 16→64 之间饱和（776 → 1016 tok/s），而 **TTFT p50 从 34 ms 跳到 412 ms**，
-ITL 几乎不动（6.5 ms）。这就是过载时的典型形状 —— **先坏的是排队延迟，不是单步速度**。
-`E2E p99` 那 1.3–2.4 s 主要来自"排队 + 40 条请求的批次尾巴"，不是单条慢。
+三笔账：
 
-fake 引擎的常数是写死的（prefill 20 ms + 0.06 ms/token，decode 6 ms/步），
-所以这张表**只说明调度器的行为**，不能当模型性能。真数字用 `--engine real` 跑。
+- **图对单行 = 3.20×**（21.152 → 6.617 ms）。省的是 CPU 派发，不是 GPU 计算：
+  eager 一步要发 1800+ 个 kernel（M0 数的 1851 个 ATen 算子），图里只有一次 replay。
+- **16 行只比 1 行慢 1.42×**（6.617 → 9.411 ms），所以按 `max_rows` 补零的代价是
+  "多 42% 的时间换固定的 batch 维"。分摊到 token：1 行 6.617 ms/token，
+  16 行 **0.588 ms/token（11.3×）**。
+- **16 行时图上图下 = 2.72×**（25.584 → 9.411 ms）。为什么不是 3.20×：行数多了以后
+  GPU 计算开始占主导，CPU 派发那部分能被掩盖掉一部分。
+
+### 4.2 serving 吞吐（闭环 16 并发、192 条请求、`_w5_saturate.sh`）
+
+| | 吞吐 | ITL p50 | 说明 |
+| --- | --- | --- | --- |
+| eager | 410.2 tok/s | 29.9 ms | 834 步 |
+| `--graph` | **875.0 tok/s** | **10.97 ms** | 831 步 |
+
+**2.13×**。两者步数几乎相同（834 vs 831）、每步产 14.8 token（≈`max_running 16`），
+说明**图不改步数、只改每步成本**。此刻上限已被 prefill 拖住：
+`wall 14.04 s ÷ 831 步 = 16.9 ms`，而 decode 步本身只有 11 ms。
+
+开环扫描（eager）：qps=4 → 90.4 tok/s、TTFT p50 135 ms；qps=16 → 321.8 tok/s、
+TTFT p50 373 ms、ITL p50 56.5 ms。**过载时先坏的是排队延迟，不是单步速度。**
+
+### 4.3 前缀缓存（24 条共享 512 token 前缀，qps=4，同一次运行内 A/B）
+
+| | 命中 token | TTFT p50 | TTFT p99 | E2E p99 | 吞吐 |
+| --- | --- | --- | --- | --- | --- |
+| 开 | **11776**（=23×512） | 42.1 ms | **72.8 ms** | **730 ms** | 132.9 tok/s |
+| 关 | 0 | 54.0 ms | **469.9 ms** | 1352 ms | 133.2 tok/s |
+
+**前缀缓存买到的是尾延迟**（p99 TTFT 6.5×、E2E p99 1.85×），吞吐几乎不动 ——
+因为吞吐由 decode 决定，而缓存只省 prefill。
+
+配套的一条设计教训：第一版**只在请求结束时登记哈希**，于是 12 条同前缀请求同时到达时
+命中恒为 0（它们互相看不见对方还没结束的块）。改成 `commit_prefix_incremental()`：
+块一写满就进表，滚动哈希与已登记块数挂在请求上（避免每步 `O(全文)` 重算）。
+
+### 4.4 int8 KV（`_w15_int8.py`，`--kv-dtype int8`）
+
+| 账 | 数字 |
+| --- | --- |
+| 显存 | fp16 池 48.19 MiB → int8 **24.09 MiB（2.00×）**，同样显存多装 2 倍 token |
+| 精度（greedy 逐位一致） | **96/96 = 100%**（4 条 prompt × 24 token） |
+| 精度（teacher-forced） | top-1 **97.7%** · top-5 **100%** · logits 相对误差 **5.52%** · KL **0.0167** |
+| 速度（单行 decode） | fp16 22.05 → int8 24.60 ms/步 = **0.896×（更慢）** |
+
+**为什么更慢还要做**：单行 decode 是**权重带宽 bound**（942 MB/步），KV 只占几十 MB，
+量化 KV 省不下时间；它的价值在"同样显存能同时装 2 倍的 KV"，也就是支撑更高并发。
+
+标定这件事本身有个坑，值得单独记：`per-layer` 标量 scale 会被 K 的离群通道撑爆
+（实测某层 `|K|max = 223`，步长 1.75，正常值只剩 5 个量化格 → attention 输出误差 17%、
+整句退化成"请请开始请开始"）。改成 **per-channel（每层每头每通道一个 scale）** 后，
+量化往返误差 0.21–0.75%，attention 输出误差 1.55–2.88%（同幅度高斯噪声对照 1.26–2.55%，
+比值 1.13×，属于正常放大）。
+
+**标定样本长度比粒度还重要**：10 token 的样本会让 V 的 absmax 被低估，实测 V 往返误差
+11%、截断率 13%；换成约 200 token 的样本后降到 1.4%、1.1%。所以默认 `--calib-prompt`
+就是长文本，短于 64 token 会在标定时打印警告（`_w20_gran.py` 是四象限实验脚本）。
+
+### 4.5 桩引擎的调度行为（无卡可复现，`run_bench.py --engine fake`）
+
+| qps | tok/s | TTFT p50 | TTFT p99 | ITL p50 |
+| --- | --- | --- | --- | --- |
+| 1 | 63.0 | 30.1 | 43.0 | 6.45 |
+| 4 | 238.0 | 33.5 | 61.8 | 6.46 |
+| 16 | 775.6 | 34.0 | 61.6 | 6.56 |
+| 64 | 1015.5 | **412.3** | **1356.8** | 6.59 |
+
+桩引擎的常数是写死的（prefill 20 ms + 0.06 ms/token，decode 6 ms/步），
+所以这张表**只说明调度器行为**，不是模型性能。
 
 ---
 
 ## 5. 与 vLLM 的五条差异（以及各自的代价）
 
-读完 vLLM 的 `core/scheduler.py` 与 `v1/core/block_pool.py` 之后，逐条对比：
+读完 vLLM 的 `core/scheduler.py` 与 `v1/core/block_pool.py` 之后逐条对比：
 
-| # | vLLM 的做法 | 本项目的做法 | 代价 / 收益 |
+| # | vLLM | 本项目 | 代价 / 收益 |
 | --- | --- | --- | --- |
-| 1 | 抢占**可能**在准入时发生（`_preempt` 由调度器在分配失败时触发） | 准入不抢占，只有"在跑的批"要扩块时抢 | 少了抖动与饿死，但重请求可能卡在队列里更久 |
-| 2 | 支持 **recompute 与 swap** 两种抢占，按请求组配置 | 只有 recompute | 少一条出错路径；长 prompt 被抢占后重算很贵 |
-| 3 | block size 默认 16，且 **per-request 可不同**（watermark 调优） | 全局固定 16 | 简单；短请求有内碎片（实测 8 行长度 20/37/48/192 时浪费 31%） |
-| 4 | 前缀缓存用 **block hash 链 + LRU 淘汰**（`cached_block_hash_to_block`） | 哈希链做了，**没有 LRU 淘汰**：只在 `alloc` 重发时失效 | 少了淘汰策略，长期跑会占住块；本项目场景（短时压测）够用 |
-| 5 | 调度与执行**解耦**（`Scheduler` 出 `SchedulerOutput`，worker 异步执行） | 单线程"调度→执行→同步"串行 | 少了流水线重叠（调度那几毫秒不重叠），但状态机简单得多 |
+| 1 | 抢占**可能**在准入时发生 | 准入不抢占，只有"在跑的批"要扩块时抢 | 少抖动与饿死；重请求可能在队列里等更久 |
+| 2 | 支持 recompute 与 swap | 只有 recompute | 少一条出错路径；长 prompt 被抢占后重算很贵 |
+| 3 | block size 默认 16，可 per-request 不同 | 全局固定 16 | 简单；短请求内碎片（P=20 时浪费 37%） |
+| 4 | 前缀缓存 = 块哈希链 + **LRU 淘汰** | 哈希链做了，**没有 LRU** | 长期跑会占住块；短时压测够用 |
+| 5 | 调度与执行解耦（`SchedulerOutput` + worker） | 单线程"调度→执行→同步" | 少了流水线重叠，状态机简单得多 |
 
-另外两条更本质的差异，写在这里避免被误读成"我实现了 vLLM"：
+两条更本质的差异，写在这里避免被误读成"我实现了 vLLM"：
 
-- vLLM 的 attention backend 有 FlashAttention / FlashInfer / Triton 多套并可切；
-  这里只有一套 Triton kernel（decode + prefill），性能与 FlashInfer 差一档（没测，不敢报数）。
-- vLLM 支持 TP/PP 多卡、投机解码、结构化输出、LoRA 热插拔；这里全都没有。
+- vLLM 的 attention backend 有 FlashAttention / FlashInfer / Triton 多套可切；
+  这里只有一套 Triton kernel（decode / prefill / int8 decode），性能与 FlashInfer 差一档（**没测，不敢报数**）。
+- 没有 TP/PP、投机解码、结构化输出、LoRA 热插拔。
 
 ---
 
-## 6. 八个缺口 → 落到哪个文件
+## 6. 八个缺口 → 文件 → 验收
 
-| # | 缺口 | 实现 | 验收 |
+| # | 缺口 | 实现 | 验收（实测） |
 | --- | --- | --- | --- |
-| 1 | HTTP + streaming | `server.py`（`/v1/chat/completions` 流式/非流式、`/v1/completions`、`/v1/stream`）、`protocol.py` | `curl -N` 能看到逐帧到达；`X-Accel-Buffering: no` 防"假流式" |
-| 2 | 真实负载 | `workload.py`（对数正态长度 + Poisson 到达 + `--shared-prefix`）、`client.py --dataset` | `run_bench.py` 的 qps 扫描表 |
-| 3 | 在线可观测 | `stats.py` + `/metrics` | Prometheus 文本（本机渲染 22 行起，随 `status` 标签增长），`# HELP`/`# TYPE` 与数值格式在 `_selftest_runtime.py` 里逐行校验 |
-| 4 | 抢占与准入 | `sched.py::_preempt_one / _ensure_capacity` | 抢占 3 次后**输出与不抢占逐 token 一致** |
-| 5 | 真分配器 | `blocks.py`（free list + refcount + CoW + 链式哈希） | CoW 在 `fork(beams=4)` 时触发 2 次拷贝；`check_invariants` 抓出过"块二次发出" |
+| 1 | HTTP + streaming | `server.py`、`protocol.py` | `_w24_fake_server.sh` 15 项全过；`X-Accel-Buffering: no` 防假流式 |
+| 2 | 真实负载 | `workload.py`（对数正态长度 + Poisson 到达 + `--shared-prefix`）、`client.py --dataset` | 4.2 / 4.3 两张表 |
+| 3 | 在线可观测 | `stats.py` + `/metrics`（ttft/itl/e2e/queue 分位、前缀命中、KV 占用率、步耗时直方图） | `_selftest_runtime.py` 逐行校验 Prometheus 文本格式 |
+| 4 | 抢占与准入 | `sched.py::_preempt_one / _ensure_capacity` | 抢占 3 次后输出与不抢占**逐 token 一致** |
+| 5 | 真分配器 | `blocks.py`（free list + refcount + CoW + 链式哈希 + 增量登记） | CoW 在 `fork(beams=4)` 触发 2 次拷贝；`check_invariants` 抓出过"块二次发出" |
 | 6 | 读 vLLM 源码 | 第 5 节 | 5 条差异 + 各自代价 |
-| 7 | KV 量化 | `kvquant.py` + `paged_attn._paged_decode_q8` + `engine.calibrate()` | `_selftest_kernel.py` 用例 5（误差与截断率） |
-| 8 | 部署外壳 | `Dockerfile` + `docker-compose.yml` + `run_server.sh` + `requirements-serving.txt` | `docker run --gpus all` 后 `curl /healthz` |
+| 7 | KV 量化 | `kvquant.py` + `paged_attn._paged_decode_q8` + `engine.calibrate()` | 4.4 三本账 |
+| 8 | 部署外壳 | `Dockerfile`、`Dockerfile.fake`、`docker-compose.yml`、`run_server.sh` | 假镜像 **17 项全过**（构建/非 root/HEALTHCHECK/SSE/指标/SIGTERM）；真镜像未构建完（1.3 已说明） |
 
 ---
 
-## 7. 已知限制（按"面试被追问时会疼"排序）
+## 7. 已知限制（按"被追问时会疼"排序）
 
-1. **prefill 没有批量化**：每条请求单独 prefill，所以 3 条 60-token prompt 的 TTFT 是
-   3 × 23.6 = 72 ms，而不是一次 23.6 ms。p5 的 M2b 里做过 `admit_many`，这里为了
-   "一行一块表"的简单性没接。
-2. **没有 LRU 淘汰**：前缀缓存只增不减（见第 5 节第 4 条）。
-3. **block size 全局固定**，短请求内碎片明显。纯算术：容量按 16 对齐，所以
-   P=20 时容量 32（浪费 12，37%）、P=100 时容量 112（浪费 12，11%）、P=1000 时浪费 8（0.8%）。
-   vLLM 让不同请求用不同 block size 就是为了压这个。
-4. **没有 swap**：长 prompt 被抢占 = 重算整条，代价高。
-5. **`max_rows` 与 `num_blocks` 一起决定并发上限**；`RuntimeConfig.check()` 会拒绝
-   必然 OOM 的组合，但没有做"按显存自动推 max_rows"。
-6. **kernel 性能没对齐 FlashInfer**：p5 测过它与 dense SDPA 打平（1.07×/0.98×），
-   比 `gather+SDPA` 快 3.44×，仅此而已。
-7. **全链路没在 8 GB 卡上跑过真实模型**：`engine.py` 与 `paged_attn.py` 只做了静态核对
-   与自检脚本，第一次真跑大概率还要修 2–3 个形状/设备上的小错（p5 的经验值）。
+1. **prefill 没有批量化**：每条请求单独 prefill。3 条 60-token prompt 的 TTFT 是 3×23.6 = 72 ms，
+   而不是一次 23.6 ms。p5 的 M2b 里做过 `admit_many`，这里为"一行一块表"的简单性没接。
+2. **没有 LRU 淘汰**：前缀缓存只增不减（第 5 节第 4 条）。
+3. **block size 全局固定**：容量按 16 对齐，P=20 浪费 12（37%）、P=100 浪费 12（11%）、
+   P=1000 浪费 8（0.8%）。
+4. **没有 swap**：长 prompt 被抢占 = 整条重算。
+5. **`max_rows` 与 `num_blocks` 一起决定并发上限**；`RuntimeConfig.check()` 只拒绝必然 OOM
+   的组合，没有"按显存自动推 `max_rows`"。
+6. **kernel 没对齐 FlashInfer**：只做到与 dense SDPA 打平（p5：1.07×/0.98×）、
+   比 `gather+SDPA` 快 3.44×。
+7. **int8 KV 单行更慢**（0.896×）。想要它变快，必须让 KV 读取在步时间内占更大比例，
+   也就是高并发（未测，因为要先把 4.2 的 prefill 瓶颈压下去）。
 
 ---
 
-## 8. 复现
+## 8. 复现（全部命令）
 
 ```bash
-# 零依赖（任何机器）
+# ── 零依赖：任何机器 ───────────────────────────────
 python _selftest.py                 # 10 例
-python _selftest_runtime.py         # 10 例
+python _selftest_runtime.py         # 12 例
+python _w23_check.py                # 17 项静态接线检查
 python run_bench.py --engine fake --qps 1,4,16,64 --requests 40
+bash   _w24_fake_server.sh          # HTTP/SSE/指标/退出（桩引擎，无 GPU）
 
-# 需要 GPU + triton
-~/.venvs/torch/bin/python _selftest_kernel.py --model ~/models/Qwen2.5-0.5B-Instruct
+# ── 需要 GPU + triton ─────────────────────────────
+M=~/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae55*
+bash _w14_regress.sh                          # 三层回归：纯 Python + kernel + 真模型
+~/.venvs/torch/bin/python _w25_rows.py --model $M      # 4.1 的 2×2
+~/.venvs/torch/bin/python _w15_int8.py --model $M      # 4.4 三本账
+~/.venvs/torch/bin/python _w17_logits.py --model $M    # prefill logits 对比
+~/.venvs/torch/bin/python _w18_iso.py --model $M       # 量化三段隔离 + 噪声对照
+~/.venvs/torch/bin/python _w20_gran.py --model $M      # 标定粒度 × 样本长度 四象限
 
-# 需要 GPU + torch + fastapi
-bash run_server.sh
+# ── 服务 + 压测 ───────────────────────────────────
+bash run_server.sh --graph                    # 或 --kv-dtype int8
 python client.py --url http://127.0.0.1:8000 --mode open --qps 8 --requests 64
+bash _w5_saturate.sh                          # 4.2 的闭环饱和（eager/graph 各一次）
+bash _w13_incr.sh                             # 4.3 的前缀缓存 A/B
+
+# ── 容器 ─────────────────────────────────────────
+bash _w26_docker_fake.sh                      # 构建+起容器+17 项检查（无 GPU，已验）
+bash _w21_docker_probe.sh                     # GPU 容器前置条件自查（本机缺 nvidia toolkit）
 ```
 
-文件索引：
+### 文件索引
 
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
-| `blocks.py` | 239 | 物理块池：refcount、CoW、链式哈希前缀缓存、失效 |
-| `sched.py` | 453 | 调度器：准入、chunked prefill 预算、抢占（recompute）、beam fork |
-| `runtime.py` | 377 | 生命周期：提交/超时/取消/记账/指标/驱动线程 |
-| `stats.py` | 228 | 分位数、滑动窗口速率、Prometheus 文本渲染 |
-| `workload.py` | 121 | 长度分布（对数正态）、Poisson 到达、生成请求 |
-| `protocol.py` | 86 | SSE 帧与 OpenAI 响应体（纯函数，可单测） |
-| `kvquant.py` | 112 | KV 显存账、INT8 标定、为什么不做 per-block scale |
-| `paged_attn.py` | 331 | Triton kernel：decode / decode-int8 / prefill + 写入与兜底 |
-| `engine.py` | 270 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph |
-| `server.py` | 238 | FastAPI：流式与非流式、`/metrics`、`/v1/stream` |
-| `client.py` | 165 | 异步压测客户端（open/closed loop，读 SSE 计时） |
-| `run_bench.py` | 209 | 到达率→吞吐→尾延迟扫描；`--engine fake` 可无卡跑 |
-| `_selftest.py` | 394 | 10 例：分配器/调度/前缀/抢占/CoW/失败路径 |
-| `_selftest_runtime.py` | 276 | 10 例：SSE 分帧/EOS/取消/超时/异常/指标格式 |
-| `_selftest_kernel.py` | 166 | 6 个主题 / 10 项检查（需 GPU）：块表可置换/行独立/kernel-vs-gather/写入位置/int8/图 |
-
+| `blocks.py` | 307 | 物理块池：refcount、free list、CoW、链式哈希前缀缓存（含增量登记） |
+| `sched.py` | 516 | 调度器：准入、chunked prefill 预算、抢占（recompute）、beam fork |
+| `runtime.py` | 445 | 生命周期：提交/超时/取消/记账/指标/驱动线程 |
+| `stats.py` | 273 | 分位数、滑动窗口速率、Prometheus 文本渲染 |
+| `workload.py` | 144 | 长度分布（对数正态）、Poisson 到达、生成请求 |
+| `protocol.py` | 116 | SSE 帧与 OpenAI 响应体（纯函数，可单测） |
+| `kvquant.py` | 184 | KV 显存账、per-channel INT8 标定、粒度选择 |
+| `calib_text.py` | 33 | 标定样本（短/长两档 + 长度阈值，附四象限实测表） |
+| `paged_attn.py` | 477 | Triton kernel：decode / decode-int8 / prefill + 写入 + gather 兜底 |
+| `engine.py` | 377 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph + `patch()/unpatch()` |
+| `server.py` | 332 | FastAPI：流式/非流式、`/metrics`、`/v1/stream`、`--engine fake`、预热 |
+| `client.py` | 203 | 异步压测客户端（open/closed loop，读 SSE 计时） |
+| `run_bench.py` | 271 | 到达率→吞吐→尾延迟扫描；`--engine fake` 可无卡跑 |
+| `_selftest.py` | 455 | 纯 Python：分配器/调度/前缀/抢占/CoW/失败路径 |
+| `_selftest_runtime.py` | 364 | 纯 Python：SSE 分帧/EOS/取消/超时/异常/指标格式 |
+| `_selftest_kernel.py` | 304 | GPU：8 节（块表/kernel 对拍/prefill causal/int8/图/真模型逐位） |
+| `_w26_docker_fake.sh` | 132 | 容器全链路：构建 / 非 root / HEALTHCHECK / SSE / 指标 / 优雅退出 |
+| `Dockerfile.fake` | 55 | 不含 torch 的镜像外壳（上面那个脚本用它把部署面验完） |

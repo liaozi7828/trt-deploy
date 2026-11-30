@@ -24,12 +24,35 @@ import json
 import random
 import time
 
+import calib_text
 import workload
 from runtime import RuntimeConfig, ServingRuntime
 from stats import percentile
 
 
 # --------------------------------------------------------------- 假引擎
+class FakeTokenizer:
+    """给 FakeEngine 用的假分词器，只为让 HTTP 层能跑通。
+
+    它必须提供 server.py 实际用到的那几个接口：`__call__`（返回
+    `{"input_ids": [...]}`）、`decode`、`eos_token_id`。**故意不提供
+    `apply_chat_template`** —— 这样 server 会走它自己的退化分支（把
+    messages 拼成 "role: content"），顺带把那条分支也测到。
+
+    编码方式：每个字符映射成 `ord(ch) % 30000 + 1`，不是真实词表，但满足
+    "同一个字符串每次编出同一串 id" 这个唯一被依赖的性质。
+    """
+
+    eos_token_id: int | None = None
+
+    def __call__(self, text: str, return_tensors=None, add_special_tokens: bool = True,
+                 **_kw) -> dict:                              # noqa: ARG002
+        return {"input_ids": [ord(c) % 30000 + 1 for c in str(text)]}
+
+    def decode(self, ids, skip_special_tokens: bool = True) -> str:   # noqa: ARG002
+        return "".join(f"<{int(i)}>" for i in ids)
+
+
 class FakeEngine:
     """不碰 GPU 的引擎：token 用确定性伪随机，单步 `sleep(step_ms)` 模拟耗时。
 
@@ -48,6 +71,7 @@ class FakeEngine:
         self.n_decode_steps = 0
         self.n_prefill_calls = 0
         self.n_prefill_tokens = 0
+        self.tokenizer = FakeTokenizer()
 
     def _tok(self) -> int:
         return self.rng.randrange(1, self.vocab)
@@ -89,7 +113,8 @@ def build_engine(args):
                       block_size=args.block_size, max_rows=args.max_running,
                       kv_dtype=args.kv_dtype)
     if args.kv_dtype == "int8":
-        eng.calibrate(eng.tokenizer(args.calib_prompt)["input_ids"])
+        eng.calibrate(eng.tokenizer(args.calib_prompt)["input_ids"],
+                      margin=args.calib_margin)
     if args.graph:
         eng.capture()
     return eng
@@ -122,6 +147,12 @@ def run_one(engine, cfg: RuntimeConfig, args, qps: float) -> dict:
     rejected = 0
     next_i = 0
     n = len(items)
+    # 开环压测的墙钟下界就是「最后一条的到达时刻」= (n-1)/qps；先把它打出来，
+    # 免得看着像卡死（qps=1、120 条 → 至少 2 分钟，期间本来就没多少日志）。
+    if qps and qps > 0:
+        print(f"  └ 开环：qps={qps}、{n} 条 → 墙钟下界约 {max(0.0, (n - 1) / qps):.1f} s",
+              flush=True)
+    t_report = time.perf_counter()
     while next_i < n or rt.sched.n_active > 0:
         now_mid = time.perf_counter()
         while next_i < n and (t0 + items[next_i].arrival) <= now_mid:
@@ -137,6 +168,13 @@ def run_one(engine, cfg: RuntimeConfig, args, qps: float) -> dict:
             if gap > 0:
                 time.sleep(min(gap, 0.05))
         busy = rt.step_once()
+        # 每 2 秒打一行进度：这是"没卡死"的唯一证据
+        if time.perf_counter() - t_report >= 2.0:
+            done_now = sum(1 for h in handles if h.done)
+            print(f"    送达 {next_i}/{n} · 完成 {done_now}/{n} · "
+                  f"在跑 {rt.sched.n_active} · 拒绝 {rejected} · "
+                  f"已用 {time.perf_counter() - t0:.1f}s", flush=True)
+            t_report = time.perf_counter()
         if not busy and next_i >= n:
             break
     wall = time.perf_counter() - t0
@@ -170,14 +208,15 @@ def run_one(engine, cfg: RuntimeConfig, args, qps: float) -> dict:
 
 def _fmt(rows: list[dict]) -> str:
     head = (f"{'qps':>6} {'req':>5} {'rej':>4} {'done':>5} {'tok/s':>9} "
-            f"{'TTFTp50':>9} {'TTFTp99':>9} {'ITLp50':>8} {'E2Ep99':>9} {'抢占':>5}")
+            f"{'TTFTp50':>9} {'TTFTp99':>9} {'ITLp50':>8} {'E2Ep99':>9} "
+            f"{'抢占':>5} {'命中tok':>8}")
     lines = [head, "-" * len(head)]
     for r in rows:
         lines.append(
             f"{r['qps_target']:>6.1f} {r['requests']:>5} {r['rejected']:>4} "
             f"{r['done']:>5} {r['tok_s']:>9.1f} {r['ttft_p50']:>9.1f} "
             f"{r['ttft_p99']:>9.1f} {r['itl_p50']:>8.2f} {r['e2e_p99']:>9.1f} "
-            f"{r['preemptions']:>5}")
+            f"{r['preemptions']:>5} {r['prefix_hit_tokens']:>8}")
     return "\n".join(lines)
 
 
@@ -210,7 +249,10 @@ def main(argv=None) -> int:
     ap.add_argument("--model", default="")
     ap.add_argument("--graph", action="store_true")
     ap.add_argument("--kv-dtype", choices=("fp16", "int8"), default="fp16")
-    ap.add_argument("--calib-prompt", default="请用一句话介绍你自己。")
+    ap.add_argument("--calib-prompt", default=calib_text.CALIB_LONG,
+                    help="int8 KV 的标定样本（默认约 200 token；短样本会让 per-channel 低估）")
+    ap.add_argument("--calib-margin", type=float, default=1.0,
+                    help="scale 安全系数（≥1，短样本时可抬到 1.2–1.5 兜底）")
     ap.add_argument("--fake-step-ms", type=float, default=6.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--vocab", type=int, default=32000)

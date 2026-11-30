@@ -52,6 +52,8 @@ class Request:
     t_done: float = 0.0
     n_preempt: int = 0
     prefix_hit: int = 0
+    prefix_hash: int = 0             # 前缀缓存的滚动哈希（到 n_cached_blocks 为止）
+    n_cached_blocks: int = 0         # 已经登记进缓存、并且已写满的块数
     pending_cow: bool = False
     fail_reason: str = ""
     finish_reason: str = ""          # max_new | eos | cancelled | timeout
@@ -222,6 +224,10 @@ class Scheduler:
             req.prefix_hit = hit
             req.state = "running"
             req.t_admit = now
+            # 命中部分的块已经在缓存里登记过了：把增量登记的游标也推到那里，
+            # 否则下一步会把这几块重新哈希一遍（结果一样，纯浪费）。
+            req.n_cached_blocks = hit // self.bs
+            req.prefix_hash = self.alloc.prefix_hash_state(req.prompt[:hit]) if hit else 0
             self.running.append(req)
             if hit:
                 # 真实引擎里这是 no-op（前缀 KV 已经在那些共享块里），
@@ -291,6 +297,11 @@ class Scheduler:
         if req.blocks:
             self.alloc.dec_ref(req.blocks)
             req.blocks = []
+        # 块被释放后，之前登记的"已缓存块"和滚动哈希都对不上号了（重算会写进
+        # 新的物理块）。不清零的话，下次 commit 会接着旧索引往后算哈希 —— 算出来
+        # 的哈希是"新块里的内容"的哈希，不会报错，但前缀缓存从此错位。
+        req.n_cached_blocks = 0
+        req.prefix_hash = 0
 
     # ------------------------------------------------------------------ 一步
     def step(self, engine, now: float | None = None) -> StepPlan:
@@ -357,6 +368,15 @@ class Scheduler:
                         continue
                     r.num_computed += 1
                     self._on_token(r, out[r.rid], now)
+
+        # 3.5) 块一写满就登记进前缀缓存（vLLM 的做法）。
+        # 只在请求结束时登记的话，"同时在跑的相同前缀请求"永远互相看不见 ——
+        # 12 条共享 512 token 前缀同时提交，命中长度是 0。
+        if self.prefix_cache:
+            for r in self.running:
+                if r.blocks:
+                    r.prefix_hash, r.n_cached_blocks = self.alloc.commit_prefix_incremental(
+                        r.fed_tokens, r.blocks, r.prefix_hash, r.n_cached_blocks)
 
         # 4) 清理
         for r in list(self.running):

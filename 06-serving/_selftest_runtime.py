@@ -304,6 +304,56 @@ def test_sse_framing() -> None:
     print("  OK")
 
 
+def test_server_stream_loop() -> None:
+    """回归：服务端流式循环必须拿到 token。
+
+    这条测试是为了记住一个已经踩过的坑：`server.py` 原来写成
+        rt.wait_tokens(h, 0.05)      # 返回值被丢掉
+        new = h.take_new()           # 恒为空
+    表现为 SSE 只发一帧 finish_reason、一个 token 都没有，
+    而 /metrics 里步数照常涨（引擎在跑，只是没人把结果送出去）。
+    """
+    head("服务端流式循环（wait_tokens 的返回值就是 token）")
+    eng = FakeEngine()
+    rt = mkruntime(eng, num_blocks=64, max_running=2, default_max_new=5)
+    h = rt.submit([1, 2, 3], max_new=5)
+    rt.run_until_idle()
+
+    got: list[int] = []
+    while True:                       # 与 server.py 的 gen() 同构
+        new, done = rt.wait_tokens(h, 0.05)
+        got.extend(new)
+        if done:
+            break
+    check(got == list(h.tokens), f"应收回全部 {len(h.tokens)} 个 token，实际 {got}")
+    check(h.take_new() == [], "wait_tokens 之后再 take_new 必须为空（游标已到末尾）")
+    print(f"  收回 {len(got)} token")
+    print("  OK")
+
+
+def test_server_nonstream_path() -> None:
+    """回归：非流式路径必须拿到全部生成 token。
+
+    这条顺便把 `wait_done` 的一个隐含契约钉住：它成功返回时**会把游标推到底**
+    （`n_consumed = len(tokens)`），所以之后 `consumed_text_ids()` 等于全量。
+    一开始我以为"非流式取不到 token"，看到这条断言才确认那是误判。
+    """
+    head("服务端非流式路径（wait_done 会把游标推到底）")
+    eng = FakeEngine()
+    rt = mkruntime(eng, num_blocks=64, max_running=2, default_max_new=5)
+    h = rt.submit([1, 2, 3], max_new=5)
+    rt.run_until_idle()
+    rt.wait_done(h, 5.0)
+
+    gen = h.generated_ids()
+    check(len(gen) == 5, f"应拿到 5 个生成 token，实际 {gen}")
+    check(h.consumed_text_ids() == list(h.tokens),
+          "wait_done 之后游标应已到底，consumed_text_ids 等于全量")
+    check(h.take_new() == [], "游标已到底，再取必须为空")
+    print(f"  生成 {len(gen)} token")
+    print("  OK")
+
+
 def main() -> int:
     tests = [
         test_sse_framing,
@@ -316,6 +366,8 @@ def main() -> int:
         test_prefix_cache_runtime,
         test_error_path,
         test_metrics_text,
+        test_server_stream_loop,
+        test_server_nonstream_path,
     ]
     for t in tests:
         try:

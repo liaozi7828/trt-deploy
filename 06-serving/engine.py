@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import torch
 
+import calib_text
 import kvquant
 from paged_attn import (gather_sdpa, paged_decode, paged_prefill, require_triton,
                         write_tokens)
@@ -52,9 +53,17 @@ class PagedEngine:
             device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.tokenizer = AutoTokenizer.from_pretrained(
             str(model_path), local_files_only=True)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            str(model_path), local_files_only=True, torch_dtype=torch_dtype,
-            attn_implementation=attn_implementation).to(self.device).eval()
+        # transformers 5 把 `torch_dtype=` 改名为 `dtype=`（旧名还能用但会打
+        # deprecation 警告）。这里优先新名，只在 TypeError 时退旧名，
+        # 4.x 与 5.x 都能跑且不刷警告。
+        _kw = {"local_files_only": True, "attn_implementation": attn_implementation}
+        try:
+            self.model = AutoModelForCausalLM.from_pretrained(
+                str(model_path), dtype=torch_dtype, **_kw)
+        except TypeError:
+            self.model = AutoModelForCausalLM.from_pretrained(
+                str(model_path), torch_dtype=torch_dtype, **_kw)
+        self.model = self.model.to(self.device).eval()
 
         cfg = self.model.config
         self.cfg = cfg
@@ -69,6 +78,8 @@ class PagedEngine:
         self.kv_dtype = "fp16"
 
         self.quant = kvquant.KvQuantConfig(kv_dtype)
+        self._k_scale_t: list[torch.Tensor] = []   # 标定后每层一个 (hkv, d) 张量
+        self._v_scale_t: list[torch.Tensor] = []   # 同上（V 也是 per-channel）
         self.nb = self.num_blocks + 1                 # +1 = 草稿块
         self.scratch_block = self.num_blocks
         self.pool_k, self.pool_v = self._make_pools(torch_dtype)
@@ -134,7 +145,15 @@ class PagedEngine:
                 pk, pv = eng.pool_k[li], eng.pool_v[li]
                 ks, vs = eng._scales(li)
 
-                if eng._qlen == 1:
+                # ⚠️ 走哪条分支必须由 hidden_states 的序列长度决定，**不能读 eng._qlen**。
+                #   原因：`eng._qlen` 是"上一次 prefill/decode 设的值"，任何绕过
+                #   `prefill()/decode()` 而直接调 `eng.model(...)` 的代码
+                #   （比如自检里的 HF 参考实现、calibrate 的 warmup）都会带着
+                #   陈旧值进来 —— 表现为
+                #       RuntimeError: shape '[1, 5, -1]' is invalid
+                #       for input of size 896
+                #   （n=5 却进了 decode 分支，out 只有 1 个位置）。n 才是事实。
+                if n == 1:
                     # decode：max_rows 行同时写一个 token（一次高级索引 = 一个 kernel）
                     rows = eng._active_rows
                     p = eng.pos[:rows, 0]
@@ -150,7 +169,7 @@ class PagedEngine:
                                        eng.seq[:rows], eng.block_size, eng.scale,
                                        ks if pk.dtype == torch.int8 else None,
                                        vs if pk.dtype == torch.int8 else None)
-                    out = out.unsqueeze(2)
+                    out = out.unsqueeze(2).transpose(1, 2)      # (rows,1,hq,d)
                 else:
                     # prefill（一次只跑一行）：整段写池，再按块读回来算
                     write_tokens(pk, pv, eng.block_table, 0, eng._pos0,
@@ -160,11 +179,20 @@ class PagedEngine:
                         out = gather_sdpa(q, pk, pv, eng.block_table, eng.seq[:1],
                                           eng.block_size, eng.scale, ks, vs)
                     else:
+                        # kernel 里 POS / LEN 是**指针**（按行取值），所以必须传张量。
+                        # 传 Python int 会被 Triton 当成 int32 标量，报
+                        #   Unsupported ptr type triton.language.int32 in `tl.load`
                         pos0 = torch.tensor([eng._pos0], dtype=torch.int32,
                                             device=q.device)
+                        length = torch.tensor([eng._pos0 + n], dtype=torch.int32,
+                                              device=q.device)
                         out = paged_prefill(q, pk, pv, eng.block_table, pos0,
-                                            eng._pos0 + n, eng.block_size, eng.scale)
-                    out = out.transpose(1, 2)
+                                            length, eng.block_size, eng.scale)
+                    out = out.transpose(1, 2)                   # (1,n,hq,d)
+                # 两条分支到这里形状同为 (b, n, hq, d)：先并头再压平。
+                #   ⚠️ 顺序不能反：必须 transpose 到 (b,n,hq,d) 再 reshape，
+                #   直接 reshape 会把 (hq,n,d) 当成 (n,hq*d) → 头内维度全错位
+                #   （这个错在 p5 里表现成"layer0 输出 0.217 vs 参考 0.0058"）。
                 return self_attn.o_proj(out.reshape(b, n, -1)), None
             return fwd
 
@@ -172,14 +200,39 @@ class PagedEngine:
             attn = layer.self_attn
             attn.forward = make_fwd(li).__get__(attn, type(attn))
 
+    def unpatch(self) -> None:
+        """撤掉分页版 attention，回到 HF 原实现。
+
+        为什么要这个：自检里的"参考答案"必须走 **HF 原路径**，否则
+        "分页 vs 原路径一致"就变成了"分页 vs 分页一致"，什么也没证明。
+        而 patch 是写在实例字典上的（`attn.forward = ...`），
+        所以 `del attn.__dict__["forward"]` 就能退回类上的原生实现。
+        """
+        for layer in self.model.model.layers:
+            attn = layer.self_attn
+            if "forward" in attn.__dict__:
+                del attn.__dict__["forward"]
+
+    def patch(self) -> None:
+        """重新装上分页版 attention（幂等）。"""
+        self._patch_attention()
+
     def _scales(self, li: int):
-        """int8 时返回 (k_scale, v_scale) 标量；fp16 返回 (None, None)。"""
+        """int8 时返回 `(k_scale, v_scale)`；fp16 返回 `(None, None)`。
+
+        两个都是设备上的 `(n_kv_heads, head_dim)` fp32 张量（每头每通道）。
+        **为什么不能是标量**：`scale = absmax/127`，一个标量覆盖整层会被
+        离群通道撑爆（本模型 L8 实测 |K|max = 223、典型值 ~10 → 步长 1.75、
+        正常值只剩 5 个量化格，attention 输出误差 17%、整句生成退化成
+        「。。。。」；V 用 per-layer 往返 1.7%、per-channel 0.40%）。
+        见 `_w18_iso.py` 的三段隔离。
+        """
         if self.kv_dtype != "int8":
             return None, None
         if not self.quant.calibrated:
             raise RuntimeError(
                 "int8 KV 还没标定：先调 engine.calibrate(prompt)（或给 --calib-prompt）")
-        return self.quant.k_scale[li], self.quant.v_scale[li]
+        return self._k_scale_t[li], self._v_scale_t[li]
 
     # ------------------------------------------------------------- 池的搬运
     def copy_block(self, src: int, dst: int) -> None:
@@ -301,8 +354,26 @@ class PagedEngine:
 
     # ---------------------------------------------------------------- 量化
     @torch.no_grad()
-    def calibrate(self, prompt: list[int]) -> None:
-        """用一条真实 prompt 标定 int8 KV 的 per-layer scale（在线标定）。
+    def calibrate(self, prompt: list[int], margin: float = 1.0) -> None:
+        """用一条真实 prompt 标定 int8 KV 的 scale（在线标定）。
+
+        粒度：**K 和 V 都是每头每通道**（各 `hkv × head_dim` 个 scale）。
+        必须细到通道级是实测结论：`scale = absmax/127`，只要某一维有离群值，
+        该维步长就被撑大、正常值只剩几个量化格。本模型 L8 的 |K|max = 223
+        而典型值 ~10 —— per-layer 标量时步长 1.75、attention 输出误差 17%、
+        整句生成退化成「。。。。」；per-channel 后降到 1% 量级。
+
+        ⚠️ **标定样本的长度比粒度更重要**。`_w20_gran.py` 的四象限实测
+        （三条未参与标定的 prompt 取最差）：
+
+            标定量    粒度        K          V        最大截断率
+            10 tok   per-layer   7.39%      1.73%      —
+            10 tok   per-chan     2.65%     11.04%     13.41%   ← V 被低估
+            200 tok  per-chan     0.75%      1.49%      1.12%
+
+        短样本下 per-channel 会把 V 的某些通道估小、撞上 ±127 钳位，反而
+        比 per-layer 更差；把 `margin` 抬到 1.5 只能救 K（2.65→0.72%），
+        V 仍是 4.67%。所以：**样本要够长**，`margin` 只当兜底。
 
         步骤：临时换一套 fp16 池 → 跑一遍 prefill → 读每层 K/V 的 absmax →
         丢掉 fp16 池、换回 int8 池。用临时池是为了**绝不出现"int8 池里躺着
@@ -312,6 +383,13 @@ class PagedEngine:
             raise RuntimeError("只有 kv_dtype='int8' 才需要标定")
         if not prompt:
             raise ValueError("标定用的 prompt 不能为空")
+        if margin < 1.0:
+            raise ValueError(f"margin 必须 ≥ 1.0（收到 {margin}）")
+        if len(prompt) < calib_text.MIN_TOKENS_HINT:
+            print(f"  ⚠️ 标定样本只有 {len(prompt)} token（建议 ≥ "
+                  f"{calib_text.MIN_TOKENS_HINT}）：per-channel 的 absmax 会被低估，"
+                  "真实数据撞到 ±127 钳位时误差会明显变大（实测 10 token 标定时 "
+                  "V 的误差 11%、截断率 13%）。用 --calib-prompt 或 margin 兜底。")
         self.kv_dtype = "fp16"
         self.pool_k, self.pool_v = self._make_pools(torch.float16)
         try:
@@ -321,10 +399,32 @@ class PagedEngine:
             self.prefill(0, prompt, 0, list(range(need)))
             k_max, v_max = [], []
             for li in range(self.num_layers):
+                k = self.pool_k[li][:need].float()          # (need, bs, hkv, d)
+                v = self.pool_v[li][:need].float()
+                # 只对"块 × 块内位置"这两维 reduce，保留 (hkv, d)
+                kc = k.abs().flatten(0, 1).amax(dim=0)
+                vc = v.abs().flatten(0, 1).amax(dim=0)
+                k_max.append([float(x) for x in kc.reshape(-1).tolist()])
+                v_max.append([float(x) for x in vc.reshape(-1).tolist()])
+            # 截断率必须**真的量一遍**：`quantize_kv` 的默认值是 0，直接沿用
+            # 就等于打印一个没人算过的 0（那是最难查的那种"漂亮数字"）。
+            # 这里用刚标出来的 scale 在同一批数据上统计一遍，成本是 24 次
+            # 只读遍历（几毫秒）。
+            clip_n, clip_d = 0, 0
+            for li in range(self.num_layers):
                 k = self.pool_k[li][:need].float()
                 v = self.pool_v[li][:need].float()
-                k_max.append(float(k.abs().max().item()))
-                v_max.append(float(v.abs().max().item()))
+                ksv = torch.tensor(k_max[li], dtype=torch.float32,
+                                   device=self.device).clamp_min(
+                                       self.quant.scale_floor * 127.0) * margin / 127.0
+                vsv = torch.tensor(v_max[li], dtype=torch.float32,
+                                   device=self.device).clamp_min(
+                                       self.quant.scale_floor * 127.0) * margin / 127.0
+                ksv = ksv.view(1, 1, self.n_kv_heads, self.head_dim)
+                vsv = vsv.view(1, 1, self.n_kv_heads, self.head_dim)
+                clip_n += int((k.abs() / ksv > 127.5).sum().item())
+                clip_n += int((v.abs() / vsv > 127.5).sum().item())
+                clip_d += k.numel() + v.numel()
         finally:
             # 丢掉标定用的 fp16 池，回到 int8 池（`_make_pools` 按 kv_dtype 选 dtype）
             self.pool_k, self.pool_v = [], []
@@ -332,4 +432,17 @@ class PagedEngine:
                 torch.cuda.empty_cache()
             self.kv_dtype = "int8"
             self.pool_k, self.pool_v = self._make_pools(torch.float16)
-        self.quant.calibrate(k_max, v_max)
+        self.quant.calibrate(k_max, v_max, clip_n / max(1, clip_d), margin=margin)
+        want = self.n_kv_heads * self.head_dim
+        if self.quant.channels != want:
+            raise RuntimeError(
+                f"标定出来的通道数 {self.quant.channels} != "
+                f"n_kv_heads*head_dim = {want}")
+        self._k_scale_t = [
+            torch.tensor(self.quant.k_scale_flat(li), dtype=torch.float32,
+                         device=self.device).view(self.n_kv_heads, self.head_dim)
+            for li in range(self.num_layers)]
+        self._v_scale_t = [
+            torch.tensor(self.quant.v_scale_flat(li), dtype=torch.float32,
+                         device=self.device).view(self.n_kv_heads, self.head_dim)
+            for li in range(self.num_layers)]

@@ -1,14 +1,17 @@
 # 服务端依赖（GPU 侧）。纯 Python 模块（blocks/sched/stats/workload/runtime/protocol/kvquant）
 # 只用标准库，不需要装任何东西就能跑 _selftest.py / _selftest_runtime.py / run_bench.py --engine fake。
 #
-# 装法（CUDA 12.4 轮子；换成你自己的 CUDA 版本时只改 index-url）：
+# 装法（CUDA 12.8 轮子；换成你自己的 CUDA 版本时只改 index-url）：
 #   pip install -r requirements-serving.txt \
-#       --extra-index-url https://download.pytorch.org/whl/cu124
+#       --extra-index-url https://download.pytorch.org/whl/cu128
 #
-# 注意：torch 与 triton 的版本要成对。torch 2.6/2.7 自带 triton 3.2/3.3，
-# 这里不再单独钉 triton，避免 pip 装出"torch 用 A 版 triton、代码用 B 版"的分裂。
+# 为什么钉死 torch==2.11.0：本项目的所有数字（3.71× CUDA Graph、2.13× serving 吞吐、
+# int8 KV 的 97.7% top-1）都是在这个版本 + triton 3.6.0 上测的。torch 的
+# SDPA / CUDAGraph / inductor 行为在小版本间会变，换版本等于换了一把尺子。
+# 同时**不单独钉 triton**：它由 torch 决定，钉成别的版本会出现
+# "torch 期望 A、环境里装的是 B" 的分裂（症状是 Triton kernel 编译期报奇怪的错）。
 
-torch>=2.6,<2.9
+torch==2.11.0
 transformers>=4.56
 accelerate>=1.0
 safetensors>=0.4

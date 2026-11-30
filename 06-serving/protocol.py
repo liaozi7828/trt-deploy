@@ -75,9 +75,14 @@ def chat_chunk(model: str, rid: int, created: int, text: str = "",
 
 def chat_response(model: str, rid: int, created: int, text: str,
                   prompt_tokens: int, completion_tokens: int,
-                  finish_reason: str) -> dict:
-    """非流式响应。token 数直接报"我们数的"，不是猜的。"""
-    return {
+                  finish_reason: str, timings: dict | None = None) -> dict:
+    """非流式响应。token 数直接报"我们数的"，不是猜的。
+
+    `timings` 是本实现额外加的字段（vLLM 也这么干）：`ttft_ms` / `e2e_ms` /
+    `itl_ms` / `queue_ms`。OpenAI 的客户端会忽略不认识的字段，所以不破坏兼容；
+    而压测时需要它——否则只能去 `/metrics` 里看聚合值，拿不到单条请求的数。
+    """
+    body = {
         "id": chunk_id(rid),
         "object": "chat.completion",
         "created": created,
@@ -93,6 +98,9 @@ def chat_response(model: str, rid: int, created: int, text: str,
             "total_tokens": prompt_tokens + completion_tokens,
         },
     }
+    if timings:
+        body["timings"] = timings
+    return body
 
 
 def error_body(message: str, code: str = "bad_request", rid: int | None = None) -> dict:
