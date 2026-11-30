@@ -3,7 +3,7 @@
 [![CI](https://github.com/liaozi7828/trt-deploy/actions/workflows/ci.yml/badge.svg)](https://github.com/liaozi7828/trt-deploy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> 五个项目，一条主线：**把"模型能跑"变成"知道它为什么这么快、以及哪里不该优化"。**
+> 六个项目，一条主线：**把"模型能跑"变成"知道它为什么这么快、以及哪里不该优化"。**
 >
 > 01–04 在 TensorRT 上做（算子/kernel 层面）；05 故意离开 TRT，因为它问的是另外三件事——
 > **一次前向的固定成本、缓存怎么组织、请求怎么排队**。
@@ -25,6 +25,7 @@
 | 03 | **Transformer 推理优化** | 证明**一个引擎优化不了 prefill 和 decode**；KV cache 进引擎后 argmax **19/19** 一致 | [README](03-gpt-trt/README.md) |
 | 04 | **BEV 算子边界** | "TRT 没有这个算子" ≠ "该写 plugin"：**四个算子逐个实测**，两个不用写、一个写了但不划算 | [README](04-bev-ops/README.md) |
 | 05 | **LLM serving** | 一次 decode = **1851 个算子 × 9.2 µs**，GPU 只占 2.76 ms；分页 KV 省显存 3.2×、上图再拿 **3.1–3.3×** | [README](05-llm-serving/README.md) |
+| 06 | **LLM serving 系统** | 调度器 + 分页 KV 的实现级细节：准入/抢占/CoW/前缀缓存，HTTP+SSE 面，22 行 Prometheus 指标；**无卡也能跑 20 个单测** | [README](06-serving/README.md) |
 
 ---
 
@@ -117,6 +118,12 @@ python m0c_count_ops.py                    # 一次 decode 到底有几个算子
 python m0e_manual_graph.py                 # 手动 CUDA Graph 3.71×
 python m3d_graph_paged.py --rows 1,8,24,48 # 分页 KV + 整步上图
 bash   run_m5a.sh                          # prefix caching
+
+# 06 LLM serving 系统（这一层不依赖 GPU 也能验 20 个单测）
+cd 06-serving
+python _selftest.py                        # 分配器/调度/前缀缓存/抢占/CoW
+python _selftest_runtime.py                # SSE 分帧/EOS/取消/超时/指标格式
+python run_bench.py --engine fake --qps 1,4,16,64 --requests 40
 ```
 
 **注意**：`*.onnx` / `*.engine` 都在 `.gitignore` 里，需要用各项目的脚本自己生成。
@@ -126,7 +133,8 @@ bash   run_m5a.sh                          # prefix caching
 ## 说明
 
 - **01–03 的权重是随机初始化的**（`WEIGHT_SEED`），因为目标是测量延迟与数值一致性，不是模型效果；
-  **05 用的是真实训练权重**（Qwen2.5-0.5B-Instruct），所以那里的 token 可以当正确性判据。
+  **05/06 用的是真实训练权重**（Qwen2.5-0.5B-Instruct），所以那里的 token 可以当正确性判据；
+  06 的调度器/运行时是**纯 Python**，没有 GPU 也能跑测试，反过来 06 的 kernel 与模型封装**没在 GPU 上跑过**（见它的 README 第 1 节）。
 - **所有延迟都是 RTX 5060 Laptop（sm_120）上的**，车端（Orin）需要重测——方案见 [Orin 计划](02-yolov8-trt/docs/P5-orin-plan.md)。
 - **没有在真实硬件上跑过 Orin**，也没有生产级服务框架。05 有连续批处理与分页 KV 的**最小实现**，
   但没有 HTTP server、没有采样、没有淘汰策略——这些都写在每个 README 的「已知限制」里。

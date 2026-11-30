@@ -1,0 +1,48 @@
+# docker compose 起服务。模型目录通过 MODEL_DIR 指定（默认 ~/models/Qwen2.5-0.5B-Instruct）。
+#
+#   MODEL_DIR=$HOME/models/Qwen2.5-0.5B-Instruct docker compose up
+#
+# 关于 deploy.resources.reservations.devices：这是 compose 里声明的 GPU 需求，
+# 需要宿主机装 nvidia-container-toolkit；没装会报
+#   "could not select device driver ... with capabilities: [[gpu]]"。
+# 那种情况下退回 docker run --gpus all 也一样能起。
+#
+# 所有可调参数都走命令行（server.py 的 argparse），不用环境变量：
+# 这样 `docker run` / `docker compose` / 裸机 python 三种起法的语义完全一致。
+
+services:
+  serving:
+    build: .
+    image: p6-serving:0.1
+    ports:
+      - "8000:8000"
+    volumes:
+      - ${MODEL_DIR:-${HOME}/models/Qwen2.5-0.5B-Instruct}:/models/qwen:ro
+    command:
+      - "--model"
+      - "/models/qwen"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      # 2048 块 × 16 token = 32768 token 的 KV 容量 ≈ 384 MB（Qwen2.5-0.5B 每 token 12 KB）
+      - "--num-blocks"
+      - "2048"
+      - "--block-size"
+      - "16"
+      # 同一批最多 16 行。它与 --num-blocks 一起决定并发上限，
+      # RuntimeConfig.check() 会拒绝 max_running > num_blocks 这种必然 OOM 的组合。
+      - "--max-running"
+      - "16"
+      - "--kv-dtype"
+      - "fp16"
+      - "--graph"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    stop_grace_period: 30s

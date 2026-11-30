@@ -1,0 +1,22 @@
+# 服务端依赖（GPU 侧）。纯 Python 模块（blocks/sched/stats/workload/runtime/protocol/kvquant）
+# 只用标准库，不需要装任何东西就能跑 _selftest.py / _selftest_runtime.py / run_bench.py --engine fake。
+#
+# 装法（CUDA 12.4 轮子；换成你自己的 CUDA 版本时只改 index-url）：
+#   pip install -r requirements-serving.txt \
+#       --extra-index-url https://download.pytorch.org/whl/cu124
+#
+# 注意：torch 与 triton 的版本要成对。torch 2.6/2.7 自带 triton 3.2/3.3，
+# 这里不再单独钉 triton，避免 pip 装出"torch 用 A 版 triton、代码用 B 版"的分裂。
+
+torch>=2.6,<2.9
+transformers>=4.56
+accelerate>=1.0
+safetensors>=0.4
+
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.7
+httpx>=0.27
+
+# 可选：想跑 /metrics 的 Prometheus 抓取就装 prometheus-client，
+# 但本项目手写渲染（stats.Metrics.render），不装也能用。
