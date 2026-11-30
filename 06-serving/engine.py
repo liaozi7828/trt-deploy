@@ -288,7 +288,7 @@ class PagedEngine:
                 self._stage_row(i, [self.scratch_block], 1, tok=0)
         self._qlen = 1
         self._pos0 = 0
-        self._active_rows = self.max_rows
+        self._active_rows = self.max_rows        # 由 _decode_once 兜底，这里写清意图
         if self._graph is not None:
             self._graph.replay()
         else:
@@ -297,6 +297,16 @@ class PagedEngine:
         return {rid: int(t) for rid, t in zip(rids, out)}
 
     def _decode_once(self) -> None:
+        # decode 一步的"形状契约"在这里定死，**不靠调用方先设好**。
+        #   踩过的坑：int8 标定会先跑一次 prefill，prefill 把 `_active_rows` 设成 1；
+        #   之后 `capture()` 直接用 `self.ids`（max_rows 行）捕获，而 patch 里的
+        #   rows 取自 `_active_rows`=1 → 读 `seq[:1]` 却拿到 16 行的 q，报
+        #       ValueError: seq 的元素数 1 少于行数 16
+        #   fp16 没事，因为没标定、`_active_rows` 还是构造时的 max_rows。
+        #   所以这三个值属于 "_decode_once 的前置条件"，必须由 _decode_once 自己保证。
+        self._qlen = 1
+        self._pos0 = 0
+        self._active_rows = self.max_rows
         with torch.no_grad():
             out = self.model(input_ids=self.ids, position_ids=self.pos,
                              use_cache=False, return_dict=True)
@@ -337,6 +347,13 @@ class PagedEngine:
         for _ in range(3):            # 热身：Triton JIT 必须在捕获之前完成
             self._decode_once()
         torch.cuda.synchronize()
+        # 捕获前的形状自检：图里的行数在捕获那一刻定死，若此时 `_active_rows`
+        # 不是 max_rows，捕获出来的图只算 1 行，replay 时不报错但结果全错。
+        # （int8 标定会留下 _active_rows=1，这个断言就是为了不再靠记忆。）
+        if self._active_rows != self.max_rows:
+            raise RuntimeError(
+                f"捕获前 _active_rows={self._active_rows} != max_rows={self.max_rows}；"
+                "图会只算部分行且 replay 不报错")
         g = torch.cuda.CUDAGraph()
         try:
             with torch.cuda.graph(g):

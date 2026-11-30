@@ -255,7 +255,7 @@ def paged_decode(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
                  block_table: torch.Tensor, seq: torch.Tensor,
                  block_size: int, scale: float,
                  k_scale: torch.Tensor | None = None,
-                 v_scale: float | None = None) -> torch.Tensor:
+                 v_scale: torch.Tensor | None = None) -> torch.Tensor:
     """一次 decode 的 attention。
 
     q           : (rows, n_q_heads, 1, head_dim) —— 与 HF 的布局一致
@@ -263,7 +263,8 @@ def paged_decode(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
     block_table : (rows, max_blocks) int32，只读
     seq         : (rows,) int32，每行当前长度（含正在算的这个 token）
     k_scale     : int8 池必填，`(n_kv_heads, head_dim)` 张量，**每头每通道**
-    v_scale     : int8 池必填，Python float，每层一个
+    v_scale     : int8 池必填，同上（V 也是每头每通道 —— 实测 V 的离群通道
+                  也会把 per-layer 标量撑爆：1.73% → 0.40%）
     返回         : 与 q 同秩，fp16
 
     `k_scale/v_scale` 不为 None 时走 int8 路径（pool 是 int8）。
@@ -512,9 +513,25 @@ def gather_sdpa(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
         q = q.unsqueeze(2)
     rows, hq, qlen, d = q.shape
     hkv = pool_k.shape[2]
+    if block_table.dim() != 2:
+        raise ValueError(f"block_table 必须是 2 维 (rows, blocks)，收到 "
+                         f"{tuple(block_table.shape)}")
+    if block_table.shape[0] < rows:
+        raise ValueError(f"block_table 只有 {block_table.shape[0]} 行，"
+                         f"但 q 有 {rows} 行（块的赋值错了）")
     maxlen = int(seq.max().item())
     nblk = max(1, (maxlen + block_size - 1) // block_size)
-    blks = block_table[:, :nblk].long()                     # (rows, nblk)
+    if nblk > block_table.shape[1]:
+        raise ValueError(f"seq 最长 {maxlen} 需要 {nblk} 块，但块表只有 "
+                         f"{block_table.shape[1]} 列")
+    # ⚠️ 必须按 `rows` 切行。引擎传进来的是**整张** (max_rows, max_blocks) 表，
+    #   只按列切（`block_table[:, :nblk]`）会把别的行也拖进来 —— 于是 idx 的元素
+    #   数是 `max_rows * nblk * bs` 而 reshape 目标是 `rows * nblk * bs`，
+    #   报错长得像"块数不对"其实行数不对：
+    #       RuntimeError: shape '[1, 16]' is invalid for input of size 64
+    #   （max_rows=4、nblk=1、bs=16 → 64）。fp16 走 Triton paged_prefill，只有
+    #   int8 池的 prefill 会调这个函数，所以它藏了很久。
+    blks = block_table[:rows, :nblk].long()                 # (rows, nblk)
     nb, bs = pool_k.shape[0], pool_k.shape[1]
     idx = (blks[:, :, None] * bs + torch.arange(bs, device=q.device)[None, None, :])
     idx = idx.reshape(rows, nblk * bs)                      # (rows, nblk*bs)

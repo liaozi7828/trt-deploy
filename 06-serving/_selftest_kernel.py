@@ -25,6 +25,7 @@ import sys
 
 import torch
 
+import calib_text
 from paged_attn import (HAVE_TRITON, channel_scale, gather_sdpa, paged_decode,
                         paged_prefill, quantize_kv, require_triton,
                         write_tokens)
@@ -345,6 +346,31 @@ def main(argv=None) -> int:
         for i in range(1, steps):
             got.append(eng.decode([0], [got[-1]], [L + i - 1], [blocks])[0])
         check("真模型 token 与 HF 逐位一致", got == ref, f"{got} vs {ref}")
+
+        print("\n=== 9. int8 池 + CUDA Graph（引擎级，这条是补来的） ===")
+        # 为什么单列一节：int8 标定会先跑一次 prefill，把 `_active_rows` 留成 1；
+        # 紧接着 capture() 用 max_rows 行的 ids 捕获，patch 里却按 1 行去读 seq →
+        #     ValueError: seq 的元素数 1 少于行数 16
+        # fp16 永远不会碰到（没标定），所以 1–6 节全绿也照样漏掉。这就是"组合场景
+        # 必须单独测"的典型：两条路径各自验过，交叉处没人验。
+        eng8 = PagedEngine(args.model, num_blocks=256, block_size=16, max_rows=4,
+                           kv_dtype="int8")
+        calib = eng8.tokenizer(calib_text.CALIB_LONG)["input_ids"]
+        eng8.calibrate(calib)
+        p8 = eng8.tokenizer("你好，请介绍一下你自己。")["input_ids"]
+        nb8 = (len(p8) + 8 + eng8.block_size - 1) // eng8.block_size + 1
+        eager8 = [eng8.prefill(0, p8, 0, list(range(nb8)))]
+        for i in range(1, 4):
+            eager8.append(eng8.decode([0], [eager8[-1]], [len(p8) + i - 1],
+                                      [list(range(nb8))])[0])
+        eng8.capture()          # ← 标定之后立刻捕获，就是当初崩掉的那个顺序
+        check("int8 池在标定之后能捕获 CUDA Graph", eng8.graph_active)
+        # 换一段干净块重跑：块的物理内容不能残留上一次的 KV
+        blocks2 = list(range(64, 64 + nb8))
+        g8 = [eng8.prefill(0, p8, 0, blocks2)]
+        for i in range(1, 4):
+            g8.append(eng8.decode([0], [g8[-1]], [len(p8) + i - 1], [blocks2])[0])
+        check("int8 池：图与 eager 逐位一致", g8 == eager8, f"{g8} vs {eager8}")
 
     print("\n" + "=" * 60)
     if FAILS:

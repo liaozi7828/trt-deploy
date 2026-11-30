@@ -120,9 +120,26 @@ def build_engine(args):
     return eng
 
 
+def _warmup(rt: ServingRuntime, n: int) -> None:
+    """先跑几条并**丢弃**：第一次前向要付 cuBLAS 启发式、Triton autotune、
+    显存池增长。实测同一进程里连跑两遍同样的 qps=1，第二遍 TTFT p50 从
+    117.7 ms 掉到 33.0 ms —— 不预热就把一次性成本算进了第一个请求。
+
+    刻意用与真实负载不同的 token（1000..1063），否则会把前缀缓存"预热"掉，
+    真实负载的第一批请求会白捡一次命中，测出来的 TTFT 同样偏乐观。
+    """
+    if n <= 0:
+        return
+    hs = [rt.submit(list(range(1000, 1064)), max_new=8) for _ in range(n)]
+    while any(not h.done for h in hs):
+        if not rt.step_once():
+            time.sleep(0.0005)
+
+
 def run_one(engine, cfg: RuntimeConfig, args, qps: float) -> dict:
     """按 Poisson 到达跑一批请求，返回这一档的汇总。"""
     rt = ServingRuntime(engine, cfg)
+    _warmup(rt, args.warmup)
     spec = workload.WorkloadSpec(
         n_requests=args.requests, qps=qps,
         prompt=workload.LengthDist(median=args.prompt_median,
@@ -256,6 +273,11 @@ def main(argv=None) -> int:
     ap.add_argument("--fake-step-ms", type=float, default=6.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--vocab", type=int, default=32000)
+    ap.add_argument("--warmup", type=int, default=2,
+                    help="测量前先跑几条并丢弃（默认 2）。第一次前向要付 cuBLAS "
+                         "启发式 / Triton autotune / 显存池增长——实测同一份配置连跑"
+                         "两次，第二次 TTFT 从 117.7 掉到 33.0 ms；不预热等于把一次性"
+                         "成本摊到第一个请求上。0 = 不预热（只用于演示这个陷阱）")
     ap.add_argument("--out", default="", help="把每档结果写成 JSON")
     args = ap.parse_args(argv)
 

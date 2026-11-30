@@ -1,5 +1,3 @@
-> ← [返回主页](../README.md)　·　**项目⑥ LLM Serving 系统** ｜ [01](../01-resnet50-trt/README.md) · [02](../02-yolov8-trt/README.md) · [03](../03-gpt-trt/README.md) · [04](../04-bev-ops/README.md) · [05](../05-llm-serving/README.md) · [06](README.md)
-
 # p6 · 手写 LLM serving（分页 KV + 连续批处理 + CUDA Graph + int8 KV）
 
 把 p5 里那些"离线 benchmark 脚本"做成**一个有 HTTP 接口、有调度器、有指标、能容器化的服务**。
@@ -41,7 +39,7 @@
 
 ### 1.3 需要 GPU 的部分（三个自检脚本，`bash _w14_regress.sh` 一次跑完）
 
-`_selftest_kernel.py` 八节全过，关键值：
+`_selftest_kernel.py` 九节全过，关键值：
 
 | 检查 | 结果 |
 | --- | --- |
@@ -56,6 +54,13 @@
 | CUDA Graph：捕获期 kernel 未执行 / 重置后归零 / 只读区不被写 | 通过 |
 | 图 vs eager 输出 | **逐位一致** |
 | 真模型 5 token vs HF 原路径 | **逐位一致** `[49434, 239, 101909, 15469, 110498]` |
+| int8 池在**标定之后**立刻捕获 CUDA Graph，图 vs eager | **逐位一致** `[49434, 239, 101909, 15469]` |
+
+最后一行是补出来的：这条组合路径此前根本没被跑过，一跑就崩
+（`ValueError: seq 的元素数 1 少于行数 16`——标定内部会跑一次 prefill，把
+`_active_rows` 改成 1，接着 `capture()` 却按 `max_rows` 行捕获）。修法是把
+"decode 一步的形状契约"钉在 `_decode_once()` 里，并在捕获前断言
+`_active_rows == max_rows`：图只会算部分行、且 replay **不报错**，只错数值。
 
 **没验过的一件事**：`Dockerfile`（真 GPU 镜像）没能在本机**构建完** —— Docker Hub 拉取速度只有
 约 65 KB/s，torch 那一层 1 GB 以上（换阿里云源后 pip 快了，但镜像层的下载仍然很慢）。所以
@@ -216,6 +221,29 @@ TTFT p50 373 ms、ITL p50 56.5 ms。**过载时先坏的是排队延迟，不是
 11%、截断率 13%；换成约 200 token 的样本后降到 1.4%、1.1%。所以默认 `--calib-prompt`
 就是长文本，短于 64 token 会在标定时打印警告（`_w20_gran.py` 是四象限实验脚本）。
 
+**并发下的 int8（`_w27_int8_serving.sh`，同一脚本内先后跑，2048 块 × 16 token、
+16 并发 × 192 请求 × max_new 64）**：
+
+| 账 | fp16 | int8 | 差 |
+| --- | --- | --- | --- |
+| KV 池 | 384.2 MiB | **192.1 MiB** | 省一半 |
+| 吞吐 | 920.4 tok/s | 862.3 tok/s | **0.94×** |
+| ITL p50 | 10.64 ms | 10.91 ms | +2.5% |
+| TTFT p50 | 119.6 ms | 120.9 ms | +1% |
+| 调度步数 | 1712 | 1939 | +13% |
+
+两个值得注意的地方：
+
+1. **步数多了 13%**，不是持平。int8 池的 prefill 走 `gather_sdpa`（先 gather 再反量化，
+   比 Triton `paged_prefill` 慢），于是 chunked prefill 的切分变了、prefill 事件变多。
+   所以"int8 只是每步多一点算术"这个直觉在这里不成立——它连**调度轨迹**都改了。
+2. **`/metrics` 报的 TTFT (31.5 ms) 和客户端报的 (119.6 ms) 差 3.8×**。
+   我一开始以为是指标算错，写了 `_w28_metric_check.py` 在进程内直接对：
+   32 条请求逐条 `h.ttft_ms` 中位 **592.65 ms** vs `lat_ttft.summary()['p50']` **592.65 ms**
+   —— 指标与逐请求口径**完全一致**。差的是客户端：16 条 SSE 流由一个 asyncio
+   事件循环解析，满负载时"收到第一帧"的时间被它自己的调度推迟了几十毫秒。
+   结论：**并发下以服务端指标为准，客户端分位只能用来比相对值**。
+
 ### 4.5 桩引擎的调度行为（无卡可复现，`run_bench.py --engine fake`）
 
 | qps | tok/s | TTFT p50 | TTFT p99 | ITL p50 |
@@ -227,6 +255,31 @@ TTFT p50 373 ms、ITL p50 56.5 ms。**过载时先坏的是排队延迟，不是
 
 桩引擎的常数是写死的（prefill 20 ms + 0.06 ms/token，decode 6 ms/步），
 所以这张表**只说明调度器行为**，不是模型性能。
+
+### 4.6 真引擎的到达率扫描（`run_bench.py --engine real`，长度抽自对数正态）
+
+prompt 中位 96（16–384）、输出中位 64（16–160）、Poisson 到达、每档 64 条、
+`--graph`、前缀缓存开、2048 块 × 16 token：
+
+| qps | tok/s | TTFT p50 | TTFT p99 | ITL p50 | E2E p99 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 57.0 | 33.2 | 50.0 | 9.80 | 1299.8 |
+| 4 | 220.8 | 37.9 | 66.9 | 9.80 | 1349.6 |
+| 16 | 769.9 | 39.8 | **249.8** | 9.96 | 1955.3 |
+
+两点值得单独说：
+
+1. **这张表的第一版是错的，错在没预热。** 第一次跑出来 qps=1 的 TTFT p50 是
+   **201.2 ms**，而 qps=4 只有 38.6 ms —— "请求越少越慢"显然不合理。于是把
+   `--qps 1,1` 连着跑两遍（同一进程、同一份引擎）：第一遍 p50 **117.7**、
+   第二遍 **33.0**。结论是第一次前向要付 cuBLAS 启发式 / Triton autotune /
+   显存池增长，**这是一次性成本，不该算进任何一个请求的 TTFT**。
+   修法是给 `run_bench.py` 加 `--warmup N`（默认 2，用与真实负载不同的 token 预热，
+   避免把前缀缓存预热掉——否则真实负载的第一批请求会白捡一次命中，同样是假数字）。
+   `--warmup 0` 保留下来专门用来复现这个陷阱。
+2. **qps=16 的 p99 (249.8 ms) 是排队，不是变慢**：p50 仍 39.8 ms。
+   同一时刻最多 16 条在跑，第 17 条要等一个 prefill 窗口 —— 这正是
+   §4.5 里桩引擎在 qps=64 时 TTFT 跳到 412 ms 的同一个机制。
 
 ---
 
@@ -300,12 +353,17 @@ bash _w14_regress.sh                          # 三层回归：纯 Python + kern
 ~/.venvs/torch/bin/python _w17_logits.py --model $M    # prefill logits 对比
 ~/.venvs/torch/bin/python _w18_iso.py --model $M       # 量化三段隔离 + 噪声对照
 ~/.venvs/torch/bin/python _w20_gran.py --model $M      # 标定粒度 × 样本长度 四象限
+~/.venvs/torch/bin/python run_bench.py --engine real --model $M --graph \
+    --qps 1,4,16 --requests 64 --prompt-median 96 --prompt-max 384 \
+    --output-median 64 --out /tmp/bench_real.json      # 4.6 的到达率扫描
 
 # ── 服务 + 压测 ───────────────────────────────────
 bash run_server.sh --graph                    # 或 --kv-dtype int8
 python client.py --url http://127.0.0.1:8000 --mode open --qps 8 --requests 64
 bash _w5_saturate.sh                          # 4.2 的闭环饱和（eager/graph 各一次）
 bash _w13_incr.sh                             # 4.3 的前缀缓存 A/B
+bash _w27_int8_serving.sh                     # 4.4 的并发 int8 对照（fp16 vs int8）
+~/.venvs/torch/bin/python _w28_metric_check.py # 核对 /metrics 分位 = 逐请求 ttft_ms
 
 # ── 容器 ─────────────────────────────────────────
 bash _w26_docker_fake.sh                      # 构建+起容器+17 项检查（无 GPU，已验）
@@ -316,21 +374,23 @@ bash _w21_docker_probe.sh                     # GPU 容器前置条件自查（�
 
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
-| `blocks.py` | 307 | 物理块池：refcount、free list、CoW、链式哈希前缀缓存（含增量登记） |
-| `sched.py` | 516 | 调度器：准入、chunked prefill 预算、抢占（recompute）、beam fork |
+| `blocks.py` | 355 | 物理块池：refcount、free list、CoW、链式哈希前缀缓存（含增量登记） |
+| `sched.py` | 562 | 调度器：准入、chunked prefill 预算、抢占（recompute）、beam fork |
 | `runtime.py` | 445 | 生命周期：提交/超时/取消/记账/指标/驱动线程 |
 | `stats.py` | 273 | 分位数、滑动窗口速率、Prometheus 文本渲染 |
 | `workload.py` | 144 | 长度分布（对数正态）、Poisson 到达、生成请求 |
 | `protocol.py` | 116 | SSE 帧与 OpenAI 响应体（纯函数，可单测） |
-| `kvquant.py` | 184 | KV 显存账、per-channel INT8 标定、粒度选择 |
+| `kvquant.py` | 208 | KV 显存账、per-channel INT8 标定、粒度选择 |
 | `calib_text.py` | 33 | 标定样本（短/长两档 + 长度阈值，附四象限实测表） |
-| `paged_attn.py` | 477 | Triton kernel：decode / decode-int8 / prefill + 写入 + gather 兜底 |
-| `engine.py` | 377 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph + `patch()/unpatch()` |
+| `paged_attn.py` | 568 | Triton kernel：decode / decode-int8 / prefill + 写入 + gather 兜底 |
+| `engine.py` | 465 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph + `patch()/unpatch()` |
 | `server.py` | 332 | FastAPI：流式/非流式、`/metrics`、`/v1/stream`、`--engine fake`、预热 |
 | `client.py` | 203 | 异步压测客户端（open/closed loop，读 SSE 计时） |
 | `run_bench.py` | 271 | 到达率→吞吐→尾延迟扫描；`--engine fake` 可无卡跑 |
 | `_selftest.py` | 455 | 纯 Python：分配器/调度/前缀/抢占/CoW/失败路径 |
 | `_selftest_runtime.py` | 364 | 纯 Python：SSE 分帧/EOS/取消/超时/异常/指标格式 |
-| `_selftest_kernel.py` | 304 | GPU：8 节（块表/kernel 对拍/prefill causal/int8/图/真模型逐位） |
+| `_selftest_kernel.py` | 384 | GPU：9 节（块表/kernel 对拍/prefill causal/int8/图/真模型逐位/int8+图） |
+| `_w27_int8_serving.sh` | 63 | 并发下 fp16 vs int8 的三本账（池/吞吐/ITL/步数） |
+| `_w28_metric_check.py` | 34 | 进程内核对 `/metrics` 分位与逐请求 `ttft_ms` 是否同口径 |
 | `_w26_docker_fake.sh` | 132 | 容器全链路：构建 / 非 root / HEALTHCHECK / SSE / 指标 / 优雅退出 |
 | `Dockerfile.fake` | 55 | 不含 torch 的镜像外壳（上面那个脚本用它把部署面验完） |
