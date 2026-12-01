@@ -25,7 +25,7 @@
 | 03 | **Transformer 推理优化** | 证明**一个引擎优化不了 prefill 和 decode**；KV cache 进引擎后 argmax **19/19** 一致 | [README](03-gpt-trt/README.md) |
 | 04 | **BEV 算子边界** | "TRT 没有这个算子" ≠ "该写 plugin"：**四个算子逐个实测**，两个不用写、一个写了但不划算 | [README](04-bev-ops/README.md) |
 | 05 | **LLM serving** | 一次 decode = **1851 个算子 × 9.2 µs**，GPU 只占 2.76 ms；分页 KV 省显存 3.2×、上图再拿 **3.1–3.3×** | [README](05-llm-serving/README.md) |
-| 06 | **LLM serving 系统** | 调度器 + 分页 KV 的实现级细节：准入/抢占/CoW/前缀缓存，HTTP+SSE 面，22 行 Prometheus 指标；**无卡也能跑 20 个单测** | [README](06-serving/README.md) |
+| 06 | **LLM serving 系统** | 调度器 + 分页 KV 的实现级细节：准入/抢占/CoW/前缀缓存，HTTP+SSE 面，Prometheus 指标；**无卡跑 22 个单测**，**真 GPU 容器里跑通真模型**（见下） | [README](06-serving/README.md) |
 
 ---
 
@@ -119,14 +119,32 @@ python m0e_manual_graph.py                 # 手动 CUDA Graph 3.71×
 python m3d_graph_paged.py --rows 1,8,24,48 # 分页 KV + 整步上图
 bash   run_m5a.sh                          # prefix caching
 
-# 06 LLM serving 系统（这一层不依赖 GPU 也能验 20 个单测）
+# 06 LLM serving 系统（这一层不依赖 GPU 也能验 22 个单测）
 cd 06-serving
-python _selftest.py                        # 分配器/调度/前缀缓存/抢占/CoW
-python _selftest_runtime.py                # SSE 分帧/EOS/取消/超时/指标格式
+python _selftest.py                        # 分配器/调度/前缀缓存/抢占/CoW（10 例）
+python _selftest_runtime.py                # SSE 分帧/EOS/取消/超时/指标格式（12 例）
 python run_bench.py --engine fake --qps 1,4,16,64 --requests 40
+
+# 06 真 GPU 镜像（11.6 GB，容器内跑真模型 + CUDA Graph + 分页 KV）
+bash _w30_docker_gpu.sh                    # 构建 + 容器内自检 + GPU 直通探测
+bash _w31_gpu_serve.sh                     # 起真引擎，验非流式/流式/指标/优雅退出
 ```
 
 **注意**：`*.onnx` / `*.engine` 都在 `.gitignore` 里，需要用各项目的脚本自己生成。
+
+### 06 在容器里的一次真实请求（实测）
+
+| 环节 | 实测 |
+|---|---|
+| 镜像 | `p6-serving:gpu` **11.6 GB** · torch 2.11.0+cu128 · triton 3.6.0 · python 3.12 · 非 root(10001) |
+| GPU 直通 | `--device /dev/dxg -v /usr/lib/wsl:/usr/lib/wsl`，**不需要 nvidia-container-toolkit**；`cuda_available True` |
+| 就绪 | 第 **9 秒** 服务可用（`{"engine":"PagedEngine"}`） |
+| 非流式 | TTFT **402 ms** · E2E 665 ms · ITL 12.1 ms · queue 0.3 ms |
+| 流式 | **30 帧 / 32 token**，首帧 **251 ms**，帧间隔 10–16 ms（≈ITL） |
+| 指标 | `serving_steps_total 3052` · `prefix_hit_tokens_total 16` · `ttft_p50 0.33 s` · `itl_p50 0.0122 s` |
+| 退出 | `docker stop` 退出码 0 |
+
+构建期踩到的三个坑（都写进 [06-serving/README.md](06-serving/README.md) §2.3）：PyPI 的 `torch==2.11.0` 是 **cu130** 轮子（驱动 12.8 会报 `driver too old`）；**gcc 是 Triton 的运行时依赖**；`COPY` 的缓存键含文件模式（`/mnt/c` 的 755 会让 11 GB 依赖层整层失效）。
 
 ---
 
@@ -134,9 +152,10 @@ python run_bench.py --engine fake --qps 1,4,16,64 --requests 40
 
 - **01–03 的权重是随机初始化的**（`WEIGHT_SEED`），因为目标是测量延迟与数值一致性，不是模型效果；
   **05/06 用的是真实训练权重**（Qwen2.5-0.5B-Instruct），所以那里的 token 可以当正确性判据；
-  06 的调度器/运行时是**纯 Python**，没有 GPU 也能跑测试，反过来 06 的 kernel 与模型封装**没在 GPU 上跑过**（见它的 README 第 1 节）。
+  06 的调度器/运行时是**纯 Python**，没有 GPU 也能跑测试；06 的 kernel 与模型封装**在 GPU 上跑过**
+  ——裸机与容器各一套，见它 README 第 1 节的三层自检与 §1.4 的容器实测。
 - **所有延迟都是 RTX 5060 Laptop（sm_120）上的**，车端（Orin）需要重测——方案见 [Orin 计划](02-yolov8-trt/docs/P5-orin-plan.md)。
-- **没有在真实硬件上跑过 Orin**，也没有生产级服务框架。05 有连续批处理与分页 KV 的**最小实现**，
-  但没有 HTTP server、没有采样、没有淘汰策略——这些都写在每个 README 的「已知限制」里。
+- **没有在真实硬件上跑过 Orin**。05 有连续批处理与分页 KV 的**最小实现**；06 补上了 HTTP/SSE 面、
+  准入与抢占、前缀缓存与 int8 KV，但**没有采样、没有淘汰策略**——这些都写在各 README 的「已知限制」里。
 - **05 不用 TensorRT 是刻意的**：在 0.5B 这个尺度上，一次 decode 的 17–26 ms 里绝大部分是 Python 派发，
   TRT 的内核选择根本不是瓶颈。这也解释了为什么 03 的 TRT 结论不能直接搬到这里——先问瓶颈在哪，再选工具。
