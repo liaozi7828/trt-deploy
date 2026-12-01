@@ -1,9 +1,17 @@
 # 服务端依赖（GPU 侧）。纯 Python 模块（blocks/sched/stats/workload/runtime/protocol/kvquant）
 # 只用标准库，不需要装任何东西就能跑 _selftest.py / _selftest_runtime.py / run_bench.py --engine fake。
 #
-# 装法（CUDA 12.8 轮子；换成你自己的 CUDA 版本时只改 index-url）：
+# 装法（CUDA 12.8 轮子）：
 #   pip install -r requirements-serving.txt \
 #       --extra-index-url https://download.pytorch.org/whl/cu128
+#
+# 为什么写 `torch==2.11.0+cu128` 而不是 `torch==2.11.0`：
+# PyPI 上 torch 2.11.0 的**默认轮子是 CUDA 13.0 编译的**。CUDA 13 要求驱动 ≥ 580，
+# 而本项目宿主驱动是 573.22（CUDA 12.8）→ 容器里 `torch.cuda.is_available()` 报
+# "The NVIDIA driver on your system is too old (found version 12080)"，
+# 看起来像"容器没配好 GPU"，其实是**装错了轮子**。
+# 而 `==2.11.0` 同时匹配 2.11.0 和 2.11.0+cu130（比较时忽略本地版本号），
+# 解析器选版本更高的那个 → 一定踩。只有写死 `+cu128` 才是唯一解。
 #
 # 为什么钉死 torch==2.11.0：本项目的所有数字（3.71× CUDA Graph、2.13× serving 吞吐、
 # int8 KV 的 97.7% top-1）都是在这个版本 + triton 3.6.0 上测的。torch 的
@@ -11,7 +19,7 @@
 # 同时**不单独钉 triton**：它由 torch 决定，钉成别的版本会出现
 # "torch 期望 A、环境里装的是 B" 的分裂（症状是 Triton kernel 编译期报奇怪的错）。
 
-torch==2.11.0
+torch==2.11.0+cu128
 transformers>=4.56
 accelerate>=1.0
 safetensors>=0.4

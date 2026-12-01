@@ -12,7 +12,7 @@
 ## 1. 这份代码验到什么程度
 
 **下面每一行的"结果"都是我在这台机器上真跑出来的数字，命令在第 8 节可以逐条复现。**
-没有跑过的部分（GPU 镜像构建）在 1.3 里单独标出来，不混在"通过"里。
+没有跑过的部分会在行内直接标"未验"，不混在"通过"里。
 
 ### 1.1 不需要 GPU 的部分（任何机器可复现）
 
@@ -62,15 +62,34 @@
 "decode 一步的形状契约"钉在 `_decode_once()` 里，并在捕获前断言
 `_active_rows == max_rows`：图只会算部分行、且 replay **不报错**，只错数值。
 
-**没验过的一件事**：`Dockerfile`（真 GPU 镜像）没能在本机**构建完** —— Docker Hub 拉取速度只有
-约 65 KB/s，torch 那一层 1 GB 以上（换阿里云源后 pip 快了，但镜像层的下载仍然很慢）。所以
-"GPU 容器能起来"这句话这里**不写**。
+| **真 GPU 镜像**（`Dockerfile`，torch 2.11.0+cu128 + Triton + 真模型） | `_w30_docker_gpu.sh` | 构建 1096 秒、**11.6 GB**；容器内版本三项 + 9 节 GPU 自检全过 |
+| **容器里的真引擎**（Qwen2.5-0.5B + 分页 KV + CUDA Graph → HTTP） | `_w31_gpu_serve.sh` | **9 秒就绪**；非流式/流式/指标/优雅退出全过（见 1.4） |
 
-能验的部分我换了个办法验到底：`Dockerfile.fake`（不含 torch，跑桩引擎）在 `_w26_docker_fake.sh`
-里走了完整一遍 —— 构建成功、构建期自检真的执行、容器内 uid=10001、`HEALTHCHECK` 变 `healthy`、
-端口映射通、非流式/流式/指标/参数校验全通、`docker stop` 退出码 0（uvicorn 收到 SIGTERM 后
-`Application shutdown complete`）。这说明**镜像外壳本身是对的**，真镜像与它只差"多装一个 torch"。
-GPU 启动命令在 2.2，缺什么用 `_w21_docker_probe.sh` 自查。
+**没验过的一件事**：宿主机的 `nvidia-container-toolkit` 没装（`docker run --gpus all`
+会报 `failed to discover GPU vendor from CDI`）。但 WSL2 的 CUDA 走 `/dev/dxg`，把
+`/dev/dxg` 与 `/usr/lib/wsl/lib` 挂进容器就够 —— 上面那行"容器里的真引擎"就是这么跑通的，
+`torch.cuda.is_available() → True`、`device_count → 1`。
+
+### 1.4 容器内真引擎的一次完整请求（`bash _w31_gpu_serve.sh`）
+
+```
+== 2. 等引擎就绪 ==   第 9 秒：{"ok":true,"engine":"PagedEngine","step":1589}
+== 3. 非流式 ==       KV cache，全称为键值对缓存，是一种在计算机系统中用于存储键值对数据的缓存…
+                      timings {'ttft_ms': 423.12, 'e2e_ms': 693.34, 'itl_ms': 12.51, 'queue_ms': 0.51}
+                      usage {'prompt_tokens': 35, 'completion_tokens': 24}
+== 4. 流式 ==         FRAMES: 30 / 32 token  FIRST_MS: 251.4  GAPS: 10 10 10 10 16 10 ms
+== 5. /metrics ==     serving_ttft_p50_seconds 0.3300 · serving_itl_p50_seconds 0.0122 ·
+                      serving_steps_total 3052 · serving_prefix_hit_tokens_total 16
+== 6. 日志 ==         serving 起来：24 层 · 14 q / 2 kv 头 · head_dim 64 · 2048 块 × 16 token（池 384.2 MiB）
+== 7. 清理 ==         docker stop 退出码 0
+```
+
+流式那一行的 `GAPS` 是这次专门加的：**只有帧数够多、间隔在 ITL 量级，才说明 token 是一个一个
+送到客户端的**。第一版这里只有 1 帧 —— 服务端插桩查到根因是 `rt.wait_tokens()` 会在事件循环里
+阻塞（`Condition.wait`），把 uvicorn 写 socket 的回调一起饿住；丢进 `asyncio.to_thread` 也不行，
+引擎线程在做 Python 级派发、GIL 被它攥着。改成**非阻塞 `h.take_new()` + `asyncio.sleep(POLL_S)`
+（真 sleep，不是 `sleep(0)`）**才是 30 帧。这条不写进踩坑清单的话，下次还会有人用 `wait_tokens`。
+
 
 ---
 
@@ -95,27 +114,54 @@ curl -sN localhost:8000/v1/chat/completions -H 'content-type: application/json' 
 ### 2.2 容器
 
 ```bash
-# 已验（本机真跑过，17 项断言）：一条命令把构建 + 起容器 + 全套 HTTP 检查跑完
+# A. 无 GPU 的镜像（只验 HTTP/SSE/指标/优雅退出，不装 torch，54 MB）
+#    已验：一条命令把构建 + 起容器 + 17 项断言跑完
 bash _w26_docker_fake.sh
 
 # 手工做同样的事：
 docker build -f Dockerfile.fake -t p6-serving:fake \
   --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ .   # 国内加这句，否则 65 KB/s
 docker run --rm -p 8000:8000 p6-serving:fake
-curl -s localhost:8000/healthz          # {"ok":true,...,"engine":"FakeEngine",...}
 
-# 真 GPU（需要宿主装 nvidia-container-toolkit；本机没装，故未验）
-bash _w21_docker_probe.sh               # 先自查缺什么
-docker build -t p6-serving:0.1 --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ .
-MODEL_DIR=~/models/Qwen2.5-0.5B-Instruct docker compose up
+# B. 真 GPU 的镜像（torch cu128 + Triton + 真模型，11.6 GB）
+#    已验：本机构建 1096 秒，容器内 9 节 GPU 自检 + 真引擎 HTTP 全链路全过
+bash _w30_docker_gpu.sh          # 构建 + 容器内版本/自检/桩引擎；国内自动走阿里云
+bash _w31_gpu_serve.sh           # 在容器里起 Qwen2.5-0.5B + CUDA Graph，验到 SSE 逐 token
 ```
+
+**宿主没装 nvidia-container-toolkit 也能用 GPU。** WSL2 的 CUDA 是走 `/dev/dxg` 的，
+把两样东西挂进容器即可（本机实测 `cuInit→0`、`cuDeviceGetCount→1`、
+`torch.cuda.is_available()→True`）：
+
+```bash
+docker run -d --name p6-gpu \
+  --device /dev/dxg -v /usr/lib/wsl:/usr/lib/wsl -e LD_LIBRARY_PATH=/usr/lib/wsl/lib \
+  -v ~/.cache/huggingface:/home/app/.cache/huggingface:ro \
+  -e HF_HOME=/home/app/.cache/huggingface -p 8000:8000 \
+  p6-serving:gpu --model Qwen/Qwen2.5-0.5B-Instruct --graph \
+                 --num-blocks 2048 --max-running 16
+```
+
+### 2.3 三个踩过的坑（都在 Dockerfile 的注释里）
+
+1. **`torch==2.11.0` 会装成 cu130**。PyPI 上的 `2.11.0` 就是 CUDA 13 编译的，
+   而 `==2.11.0` 同时匹配 `2.11.0` 与 `2.11.0+cu130`（PEP 440 忽略本地版本号），
+   解析器选更高的那个 → 容器里 `torch.cuda.is_available()` 报
+   `The NVIDIA driver on your system is too old (found version 12080)`（宿主是 573.22 / CUDA 12.8）。
+   必须写 `torch==2.11.0+cu128`，并配 `--find-links`（+cu128 只在 PyTorch 自己的索引里）
+   + `--index-strategy unsafe-best-match`（否则 uv 只从第一个索引取包，`nvidia-*` 又只在 PyPI 镜像上）。
+2. **gcc 是运行时依赖**，不是构建依赖。Triton 第一次用到 GPU 时要用 C 编译器编一段胶水
+   （`triton/backends/nvidia/driver.py` 的 `CudaUtils`），slim 镜像里没有 → 
+   `RuntimeError: Failed to find C compiler`。`cuda_available True` 但一跑 kernel 就崩。
+3. **改代码后重建会重下 11 GB 依赖**：`COPY` 的缓存键包含文件模式，`/mnt/c` 上的文件是
+   755、构建上下文在 ext4 上要 `chmod 644`。模式一变，`COPY requirements-serving.txt`
+   这层就变，后面整层重装（实测白等 13 分钟）。`_w30_docker_gpu.sh` 里那句
+   `find "$CTX" -maxdepth 1 -type f -exec chmod 644 {} +` 就是为这个。
 
 两个镜像都**不装 curl**（`HEALTHCHECK` 用容器自带的 python 发请求）：本机实测 apt 装
 `curl + ca-certificates` 要 **281 秒**，比装全部 Python 依赖还久。
 PIP 源用 `ARG` 而不是 `ENV` —— 否则镜像会把"某个地区镜像"永远记在身上。
 
-`_w21_docker_probe.sh` 在本机的输出是：`Runtimes: runc`（没有 nvidia）、`未安装 nvidia-ctk`。
-这两件事装好之前，`--gpus all` 会报 `could not select device driver`，和代码无关。
 
 ---
 
@@ -314,7 +360,7 @@ prompt 中位 96（16–384）、输出中位 64（16–160）、Poisson 到达�
 | 5 | 真分配器 | `blocks.py`（free list + refcount + CoW + 链式哈希 + 增量登记） | CoW 在 `fork(beams=4)` 触发 2 次拷贝；`check_invariants` 抓出过"块二次发出" |
 | 6 | 读 vLLM 源码 | 第 5 节 | 5 条差异 + 各自代价 |
 | 7 | KV 量化 | `kvquant.py` + `paged_attn._paged_decode_q8` + `engine.calibrate()` | 4.4 三本账 |
-| 8 | 部署外壳 | `Dockerfile`、`Dockerfile.fake`、`docker-compose.yml`、`run_server.sh` | 假镜像 **17 项全过**（构建/非 root/HEALTHCHECK/SSE/指标/SIGTERM）；真镜像未构建完（1.3 已说明） |
+| 8 | 部署外壳 | `Dockerfile`、`Dockerfile.fake`、`docker-compose.yml`、`run_server.sh` | 假镜像 **17 项全过**（构建/非 root/HEALTHCHECK/SSE/指标/SIGTERM）；**真 GPU 镜像 11.6 GB 构建成功、容器内真模型 + CUDA Graph 全链路全过**（`_w30` / `_w31`，见 1.4） |
 
 ---
 
@@ -366,8 +412,10 @@ bash _w27_int8_serving.sh                     # 4.4 的并发 int8 对照（fp16
 ~/.venvs/torch/bin/python _w28_metric_check.py # 核对 /metrics 分位 = 逐请求 ttft_ms
 
 # ── 容器 ─────────────────────────────────────────
-bash _w26_docker_fake.sh                      # 构建+起容器+17 项检查（无 GPU，已验）
-bash _w21_docker_probe.sh                     # GPU 容器前置条件自查（本机缺 nvidia toolkit）
+bash _w26_docker_fake.sh                      # 无 GPU 镜像：构建+起容器+17 项检查（已验）
+bash _w21_docker_probe.sh                     # GPU 容器前置条件自查（本机缺 nvidia toolkit，走 /dev/dxg）
+bash _w30_docker_gpu.sh                       # 真 GPU 镜像：构建 1096 s + 容器内版本/9 节自检+桩引擎（已验）
+bash _w31_gpu_serve.sh                        # 容器里起真引擎，验到 SSE 逐 token（已验，1.4）
 ```
 
 ### 文件索引
@@ -384,7 +432,7 @@ bash _w21_docker_probe.sh                     # GPU 容器前置条件自查（�
 | `calib_text.py` | 33 | 标定样本（短/长两档 + 长度阈值，附四象限实测表） |
 | `paged_attn.py` | 568 | Triton kernel：decode / decode-int8 / prefill + 写入 + gather 兜底 |
 | `engine.py` | 465 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph + `patch()/unpatch()` |
-| `server.py` | 332 | FastAPI：流式/非流式、`/metrics`、`/v1/stream`、`--engine fake`、预热 |
+| `server.py` | 335 | FastAPI：流式/非流式、`/metrics`、`/v1/stream`、`--engine fake`、预热 |
 | `client.py` | 203 | 异步压测客户端（open/closed loop，读 SSE 计时） |
 | `run_bench.py` | 271 | 到达率→吞吐→尾延迟扫描；`--engine fake` 可无卡跑 |
 | `_selftest.py` | 455 | 纯 Python：分配器/调度/前缀/抢占/CoW/失败路径 |
@@ -392,5 +440,8 @@ bash _w21_docker_probe.sh                     # GPU 容器前置条件自查（�
 | `_selftest_kernel.py` | 384 | GPU：9 节（块表/kernel 对拍/prefill causal/int8/图/真模型逐位/int8+图） |
 | `_w27_int8_serving.sh` | 63 | 并发下 fp16 vs int8 的三本账（池/吞吐/ITL/步数） |
 | `_w28_metric_check.py` | 34 | 进程内核对 `/metrics` 分位与逐请求 `ttft_ms` 是否同口径 |
-| `_w26_docker_fake.sh` | 132 | 容器全链路：构建 / 非 root / HEALTHCHECK / SSE / 指标 / 优雅退出 |
-| `Dockerfile.fake` | 55 | 不含 torch 的镜像外壳（上面那个脚本用它把部署面验完） |
+| `_w26_docker_fake.sh` | 126 | 无 GPU 容器全链路：构建 / 非 root / HEALTHCHECK / SSE / 指标 / 优雅退出 |
+| `_w30_docker_gpu.sh` | 122 | 真 GPU 镜像：组上下文 / 构建 / 容器内版本与 9 节自检 / 桩引擎 |
+| `_w31_gpu_serve.sh` | 119 | 容器内真引擎全链路：`/dev/dxg` 直通、模型挂载、SSE 分帧、指标、退出 |
+| `Dockerfile` | 90 | 真 GPU 镜像（torch 2.11.0+cu128 + Triton + gcc，11.6 GB） |
+| `Dockerfile.fake` | 43 | 不含 torch 的镜像外壳（部署面 17 项检查用它） |

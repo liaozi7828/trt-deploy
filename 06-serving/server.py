@@ -148,12 +148,17 @@ def create_app(engine, cfg: RuntimeConfig, *, model_name: str = "qwen") -> FastA
             deadline = time.perf_counter() + keepalive_s
             try:
                 while True:
-                    # ⚠️ 必须用 wait_tokens 的**返回值**，不能再调 h.take_new()。
-                    #   wait_tokens 已经把游标推到末尾（它就是"取数入口"），
-                    #   再 take_new() 只会拿到空列表 —— 表现为流式接口一个
-                    #   token 都不吐、直接发 finish_reason，而 /metrics 里
-                    #   步数照常涨（引擎确实在跑，只是没人把 token 送出去）。
-                    new, _done = rt.wait_tokens(h, POLL_S)
+                    # 取数只用 **h.take_new()**（非阻塞、推游标），不要用
+                    # rt.wait_tokens()。两条路都试过，都不能用：
+                    #  · wait_tokens 是阻塞的（Condition.wait）；放在事件循环里
+                    #    会把 uvicorn 写 socket 的回调一起饿死；
+                    #  · 丢到 asyncio.to_thread 里也没用 —— 引擎线程在做
+                    #    Python 级派发，GIL 被它攥着，to_thread 的回调要等它
+                    #    松手。实测 32 个 token 只吐 1 帧、且是在请求结束后
+                    #    一次性到达（服务端插桩：gen ENTER @ t，poll 返回
+                    #    32 个 token 时已经是 t+795 ms，那时请求早就 done）。
+                    # 非阻塞取数 + 真 sleep（不是 sleep(0)）才让出 GIL 与 I/O。
+                    new = h.take_new()
                     if new:
                         text = engine.tokenizer.decode(list(new),
                                                        skip_special_tokens=True)
@@ -165,7 +170,7 @@ def create_app(engine, cfg: RuntimeConfig, *, model_name: str = "qwen") -> FastA
                     if time.perf_counter() > deadline:
                         yield protocol.sse_comment()      # 防止中间层掐连接
                         deadline = time.perf_counter() + keepalive_s
-                    await asyncio.sleep(0)
+                    await asyncio.sleep(POLL_S)
                 yield protocol.sse(protocol.chat_chunk(
                     model=model_name, rid=rid, created=created,
                     finish_reason=protocol.to_openai_finish(h.finish_reason)))
@@ -199,17 +204,17 @@ def create_app(engine, cfg: RuntimeConfig, *, model_name: str = "qwen") -> FastA
             deadline = time.perf_counter() + 5.0
             try:
                 while True:
-                    fresh, done = rt.wait_tokens(h, POLL_S)
+                    fresh = h.take_new()      # 非阻塞；理由见 chat 那条流式
                     if fresh:
                         yield protocol.sse({"rid": h.rid, "delta": {
                             "token_ids": list(fresh)}})
                         deadline = time.perf_counter() + 5.0
-                    if done:
+                    if h.done:
                         break
                     if time.perf_counter() > deadline:
                         yield protocol.sse_comment()
                         deadline = time.perf_counter() + 5.0
-                    await asyncio.sleep(0)
+                    await asyncio.sleep(POLL_S)
                 yield protocol.sse({"rid": h.rid, "finish_reason":
                                     protocol.to_openai_finish(h.finish_reason),
                                     "ttft_ms": round(h.ttft_ms, 3)})
