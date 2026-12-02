@@ -5,9 +5,11 @@
   · 每来一个请求就 `runtime.submit()`，然后**异步**把 token 流出去
   · `/metrics` 直接吐 Prometheus 文本
 
-⚠️ 这个文件在 WSL + RTX 5060 Laptop 上真跑过（`_w3_server.sh`）：流式 9 帧、非流式
-   6 token、`/metrics`、SIGTERM 优雅退出都验过。核心逻辑（令牌搬移、TTFT/ITL 记账、
-   取消、超时）另有 `_selftest_runtime.py` 的 12 个用例在 `FakeEngine` 上做回归。
+⚠️ 这个文件在 WSL + RTX 5060 Laptop 上真跑过（裸机 `_w31_gpu_serve.sh` 的等价命令、
+   容器里 `bash _w31_gpu_serve.sh`）：流式逐 token 分帧、非流式带 timings、`/metrics`、
+   SIGTERM 优雅退出都验过。没有 GPU 的机器上跑 `bash _w24_fake_server.sh`（桩引擎，
+   15 项 HTTP 断言）。核心逻辑（令牌搬移、TTFT/ITL 记账、取消、超时）另有
+   `_selftest_runtime.py` 的 12 个用例在 `FakeEngine` 上做回归。
 
 启动：
     python server.py --model ~/models/Qwen2.5-0.5B-Instruct \
