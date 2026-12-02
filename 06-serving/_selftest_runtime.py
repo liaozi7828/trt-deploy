@@ -160,7 +160,7 @@ def test_eos() -> None:
                     eos_token=eos, include_eos=True)
     h2 = rt2.submit([1, 2, 3], max_new=50)
     rt2.run_until_idle()
-    check(h2.tokens and h2.tokens[-1] == eos, "include_eos=True 时最后一个应是 EOS")
+    check(bool(h2.tokens) and h2.tokens[-1] == eos, "include_eos=True 时最后一个应是 EOS")
     print(f"  include_eos=False → {h.tokens}；True → {h2.tokens}")
     print("  OK")
 

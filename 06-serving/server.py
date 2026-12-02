@@ -235,7 +235,7 @@ def create_app(engine, cfg: RuntimeConfig, *, model_name: str = "qwen") -> FastA
         ids = body.get("prompt_ids")
         if not isinstance(ids, list) or not ids:
             return JSONResponse(status_code=400, content=protocol.error_body(
-                "prompt_ids 必须是非空整数数组", "bad_request", ""))
+                "prompt_ids 必须是非空整数数组", "bad_request", None))
         max_new = int(body.get("max_tokens") or cfg.default_max_new)
         h = rt.submit([int(x) for x in ids], max_new=max_new)
         try:

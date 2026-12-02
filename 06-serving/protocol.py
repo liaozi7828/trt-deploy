@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import itertools
 import json
+from typing import Any
 
 _rid_counter = itertools.count(1)
 
@@ -104,8 +105,10 @@ def chat_response(model: str, rid: int, created: int, text: str,
 
 
 def error_body(message: str, code: str = "bad_request", rid: int | None = None) -> dict:
-    body = {"error": {"message": message, "type": "invalid_request_error",
-                      "code": code}}
+    # 显式标成 dict[str, Any]：`body["error"]` 里既有 str 也有 int（request_id），
+    # 让推断出来的 `dict[str, dict[str, str]]` 去装 int 会被类型检查拦下。
+    body: dict[str, Any] = {"error": {"message": message, "type": "invalid_request_error",
+                                      "code": code}}
     if rid is not None:
         body["error"]["request_id"] = rid
     return body

@@ -1,17 +1,17 @@
 """engine.py —— 把 Qwen2.5 接到分页 KV 池上（torch / GPU 侧薄封装）。
 
 ⚠️ **这个文件没有在本机 GPU 上跑过**（开发沙箱访问不到 WSL 的显卡）。
-   所有调度/记账逻辑都在 `sched.py` / `runtime.py`（20 个单测全绿），
+   所有调度/记账逻辑都在 `scheduler.py` / `runtime.py`（20 个单测全绿），
    这里只负责"把 token 变成概率"和"把 KV 写进正确的块"。
    上 GPU 后第一件事请跑 `python _selftest_kernel.py`：它用纯 torch 的
    `gather_sdpa` 当参照答案，逐 token 对拍 Triton kernel 的输出。
 
 四个约定（改了会**静默**出错，不是崩）：
   1. **写入位置 = 当前 KV 长度**：prefill 写 `[start, start+n)`，decode 写
-     `[num_computed]`。这个数由 `sched.py` 算好传进来。
+     `[num_computed]`。这个数由 `scheduler.py` 算好传进来。
   2. **注意力读长度 = 写完之后的长度**（含刚写进去的 token）。
   3. **prefill 永远返回一个 token**（最后一个位置的 argmax），哪怕这次只是
-     一个 chunk —— 调度器用 `num_computed` 判断该不该采信（`sched.py:344`）。
+     一个 chunk —— 调度器用 `num_computed` 判断该不该采信（`scheduler.py:344`）。
   4. **decode 永远按 `max_rows` 行算**（不足的行用草稿块填充）。图的 batch
      维度必须在捕获时定死，否则 replay 的 grid 对不上。
 """
@@ -63,7 +63,11 @@ class PagedEngine:
         except TypeError:
             self.model = AutoModelForCausalLM.from_pretrained(
                 str(model_path), torch_dtype=torch_dtype, **_kw)
-        self.model = self.model.to(self.device).eval()
+        # 下面这行 pyright 会误报 "device 不能赋给参数 self"：transformers 5 的
+        # `_BaseModelWithGenerate` 桩把 `.to()` 解析成了 `__call__`，于是
+        # `self.device` 被当成"给模型自身传了个 device"。运行时没问题 ——
+        # `_selftest_kernel.py` 第 9 节在 GPU 上跑过整条路径。
+        self.model = self.model.to(self.device).eval()  # pyright: ignore[reportArgumentType]
 
         cfg = self.model.config
         self.cfg = cfg

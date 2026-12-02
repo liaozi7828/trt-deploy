@@ -357,13 +357,20 @@ class Scheduler:
                 self._on_token(req, tok, now)
 
         if plan.decodes:
-            live = [r for r in plan.decodes if r.state == "running" and r.pending is not None]
+            # 用 (请求, 待喂的 token) 成对收集：`pending` 是 `int | None`，
+            # 在列表解析里写 `if r.pending is not None` 并不能让类型检查器
+            # 相信后面那个 `int(r.pending)` 不是 None（两个解析是分开求值的）。
+            # 显式循环里收窄是成立的，也顺便让"谁被喂了什么"一眼可见。
+            live: list[tuple[Request, int]] = []
+            for r in plan.decodes:
+                if r.state == "running" and r.pending is not None:
+                    live.append((r, r.pending))
             if live:
-                out = engine.decode([r.rid for r in live],
-                                    [int(r.pending) for r in live],
-                                    [r.num_computed for r in live],
-                                    [r.blocks for r in live])
-                for r in live:
+                out = engine.decode([r.rid for r, _ in live],
+                                    [p for _, p in live],
+                                    [r.num_computed for r, _ in live],
+                                    [r.blocks for r, _ in live])
+                for r, _ in live:
                     if r.rid not in out:
                         continue
                     r.num_computed += 1

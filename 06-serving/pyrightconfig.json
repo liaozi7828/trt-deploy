@@ -1,0 +1,8 @@
+{
+  "// 说明": "p6 是一组平铺的脚本，没有包结构；默认 pyright 会把同目录的 import 判成'找不到模块'。extraPaths 让检查器把这些文件当顶层模块解析（与运行时 sys.path[0] 的行为一致）。",
+  "include": ["."],
+  "exclude": ["__pycache__"],
+  "extraPaths": ["."],
+  "pythonVersion": "3.12",
+  "typeCheckingMode": "basic"
+}

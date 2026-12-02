@@ -202,8 +202,10 @@ def main(argv=None) -> int:
           f"k rel={rel_q:.3e} · v rel={rel_vq:.3e} · 截断率={clip * 100:.4f}%")
     check("截断率为 0", clip == 0.0, f"{clip:.6f}")
     # 标量 scale 必须被拦下（防止有人退回粗粒度）
+    # 这里**故意**传 float 而不是张量：签名要求 Tensor，本用例就是在验类型校验
+    # 真的生效（`_scale_ptr` 会抛 TypeError）。所以对这两处故意违规关掉检查。
     try:
-        paged_decode(q, kq, vq, bt, seqs, bs, scale, 0.5, 0.5)
+        paged_decode(q, kq, vq, bt, seqs, bs, scale, 0.5, 0.5)  # pyright: ignore[reportArgumentType]
         scalar_rejected = False
     except TypeError:
         scalar_rejected = True

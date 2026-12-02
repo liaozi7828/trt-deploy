@@ -1,3 +1,5 @@
+> ← [返回主页](../README.md)　·　**项目⑥ LLM Serving 系统** ｜ [01](../01-resnet50-trt/README.md) · [02](../02-yolov8-trt/README.md) · [03](../03-gpt-trt/README.md) · [04](../04-bev-ops/README.md) · [05](../05-llm-serving/README.md) · [06](README.md)
+
 # p6 · 手写 LLM serving（分页 KV + 连续批处理 + CUDA Graph + int8 KV）
 
 把 p5 里那些"离线 benchmark 脚本"做成**一个有 HTTP 接口、有调度器、有指标、能容器化的服务**。
@@ -19,7 +21,7 @@
 | 模块 | 怎么验的 | 结果 |
 | --- | --- | --- |
 | `blocks.py` 块分配器（refcount / free list / CoW / 链式哈希前缀缓存） | `_selftest.py` | 10/10 例通过，含"块被二次发出导致缓存失效"这条脏数据 bug |
-| `sched.py` 调度器（准入 / chunked prefill / 抢占 / beam fork） | `_selftest.py` | 14 步收敛、每步 ≤64 token、抢占 3 次后输出与不抢占**逐 token 一致** |
+| `scheduler.py` 调度器（准入 / chunked prefill / 抢占 / beam fork） | `_selftest.py` | 14 步收敛、每步 ≤64 token、抢占 3 次后输出与不抢占**逐 token 一致** |
 | `runtime.py` 生命周期（提交/超时/取消/记账/驱动线程） | `_selftest_runtime.py` | 12/12 例：SSE 逐字节分帧、EOS 摘除、取消、超时、引擎抛异常不卡死 |
 | `stats.py` / `workload.py` / `protocol.py` / `kvquant.py` | `_selftest.py` + `_selftest_runtime.py` | 分位数、Poisson 到达、SSE 帧格式、KV 显存账全部有断言 |
 | HTTP 层（流式 / 非流式 / 指标 / 优雅退出 / 参数校验） | `_w24_fake_server.sh`（桩引擎，无 GPU） | 15 项断言全过（见 1.2） |
@@ -356,7 +358,7 @@ prompt 中位 96（16–384）、输出中位 64（16–160）、Poisson 到达�
 | 1 | HTTP + streaming | `server.py`、`protocol.py` | `_w24_fake_server.sh` 15 项全过；`X-Accel-Buffering: no` 防假流式 |
 | 2 | 真实负载 | `workload.py`（对数正态长度 + Poisson 到达 + `--shared-prefix`）、`client.py --dataset` | 4.2 / 4.3 两张表 |
 | 3 | 在线可观测 | `stats.py` + `/metrics`（ttft/itl/e2e/queue 分位、前缀命中、KV 占用率、步耗时直方图） | `_selftest_runtime.py` 逐行校验 Prometheus 文本格式 |
-| 4 | 抢占与准入 | `sched.py::_preempt_one / _ensure_capacity` | 抢占 3 次后输出与不抢占**逐 token 一致** |
+| 4 | 抢占与准入 | `scheduler.py::_preempt_one / _ensure_capacity` | 抢占 3 次后输出与不抢占**逐 token 一致** |
 | 5 | 真分配器 | `blocks.py`（free list + refcount + CoW + 链式哈希 + 增量登记） | CoW 在 `fork(beams=4)` 触发 2 次拷贝；`check_invariants` 抓出过"块二次发出" |
 | 6 | 读 vLLM 源码 | 第 5 节 | 5 条差异 + 各自代价 |
 | 7 | KV 量化 | `kvquant.py` + `paged_attn._paged_decode_q8` + `engine.calibrate()` | 4.4 三本账 |
@@ -423,7 +425,7 @@ bash _w31_gpu_serve.sh                        # 容器里起真引擎，验到 S
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
 | `blocks.py` | 355 | 物理块池：refcount、free list、CoW、链式哈希前缀缓存（含增量登记） |
-| `sched.py` | 562 | 调度器：准入、chunked prefill 预算、抢占（recompute）、beam fork |
+| `scheduler.py` | 562 | 调度器：准入、chunked prefill 预算、抢占（recompute）、beam fork |
 | `runtime.py` | 445 | 生命周期：提交/超时/取消/记账/指标/驱动线程 |
 | `stats.py` | 273 | 分位数、滑动窗口速率、Prometheus 文本渲染 |
 | `workload.py` | 144 | 长度分布（对数正态）、Poisson 到达、生成请求 |

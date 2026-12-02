@@ -66,6 +66,7 @@ def main() -> int:
         k = e16.pool_k[li][:nb].reshape(-1, hkv, d)[:L].float()
         v = e16.pool_v[li][:nb].reshape(-1, hkv, d)[:L].float()
         ks, vs = e8._scales(li)          # 两个都是 (hkv, d) 张量（per-channel）
+        assert ks is not None and vs is not None, "刚标定过，int8 引擎不该给出 None"
 
         # ---- 第 1 段：量化 → 反量化 ----
         kq, vq, clip = P.quantize_kv(k, v, ks, vs)

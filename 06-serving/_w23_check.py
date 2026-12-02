@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import py_compile
+import io
 import sys
 from pathlib import Path
 
@@ -21,10 +22,10 @@ FAILS: list[str] = []
 
 # Windows 控制台默认是 GBK，打 ✅/❌ 会 UnicodeEncodeError。这里强制 UTF-8 输出，
 # 终端里可能显示成乱码，但至少不会崩（WSL 里本来就正常）。
-try:
+# 判 isinstance 而不是 hasattr：`reconfigure` 只在 TextIOWrapper 上有，类型检查器
+# 也认这个分支（`getattr`/`hasattr` 不会收窄类型）。
+if isinstance(sys.stdout, io.TextIOWrapper):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:                                        # noqa: BLE001
-    pass
 
 
 def check(cond: bool, what: str) -> None:

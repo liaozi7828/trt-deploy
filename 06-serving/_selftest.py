@@ -19,7 +19,7 @@ import sys
 import traceback
 
 from blocks import BlockAllocator, OutOfBlocks
-from sched import Rejected, Request, Scheduler
+from scheduler import Rejected, Request, Scheduler
 from stats import Dist, Histogram, Metrics, RateMeter, percentile
 from workload import LengthDist, WorkloadSpec, generate, load_lengths, summary
 

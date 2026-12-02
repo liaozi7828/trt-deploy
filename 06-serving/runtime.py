@@ -27,7 +27,7 @@ import time
 from dataclasses import dataclass, field
 
 from blocks import BlockAllocator
-from sched import Rejected, Request, Scheduler
+from scheduler import Rejected, Request, Scheduler
 from stats import Metrics
 
 
