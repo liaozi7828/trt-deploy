@@ -1,5 +1,3 @@
-> ← [返回主页](../README.md)　·　**项目⑥ LLM Serving 系统** ｜ [01](../01-resnet50-trt/README.md) · [02](../02-yolov8-trt/README.md) · [03](../03-gpt-trt/README.md) · [04](../04-bev-ops/README.md) · [05](../05-llm-serving/README.md) · [06](README.md)
-
 # p6 · 手写 LLM serving（分页 KV + 连续批处理 + CUDA Graph + int8 KV）
 
 把 p5 里那些"离线 benchmark 脚本"做成**一个有 HTTP 接口、有调度器、有指标、能容器化的服务**。
@@ -21,7 +19,7 @@
 | 模块 | 怎么验的 | 结果 |
 | --- | --- | --- |
 | `blocks.py` 块分配器（refcount / free list / CoW / 链式哈希前缀缓存） | `_selftest.py` | 10/10 例通过，含"块被二次发出导致缓存失效"这条脏数据 bug |
-| `scheduler.py` 调度器（准入 / chunked prefill / 抢占 / beam fork） | `_selftest.py` | 14 步收敛、每步 ≤64 token、抢占 3 次后输出与不抢占**逐 token 一致** |
+| `scheduler.py` 调度器（continuous/wave 准入 / chunked prefill / 抢占 / beam fork） | `_selftest.py` | 14 步收敛、每步 ≤64 token、抢占 3 次后输出与不抢占**逐 token 一致**、wave 一波塞满 |
 | `runtime.py` 生命周期（提交/超时/取消/记账/驱动线程） | `_selftest_runtime.py` | 12/12 例：SSE 逐字节分帧、EOS 摘除、取消、超时、引擎抛异常不卡死 |
 | `stats.py` / `workload.py` / `protocol.py` / `kvquant.py` | `_selftest.py` + `_selftest_runtime.py` | 分位数、Poisson 到达、SSE 帧格式、KV 显存账全部有断言 |
 | HTTP 层（流式 / 非流式 / 指标 / 优雅退出 / 参数校验） | `_w24_fake_server.sh`（桩引擎，无 GPU） | 15 项断言全过（见 1.2） |
@@ -329,6 +327,54 @@ prompt 中位 96（16–384）、输出中位 64（16–160）、Poisson 到达�
    同一时刻最多 16 条在跑，第 17 条要等一个 prefill 窗口 —— 这正是
    §4.5 里桩引擎在 qps=64 时 TTFT 跳到 412 ms 的同一个机制。
 
+### 4.7 prefill 块大小 × 准入模式：把"固定开销"从现象变成参数（`_w34c_order.sh`）
+
+p5 里连续批处理只测出 1.00–1.05×、分块 prefill 反而是 7 倍代价，看起来像
+"这两项优化没用"。真实原因是 **prefill 块太小**：p5 按 68 token/块切，
+每次调用的固定开销（Python + ATen 派发，与 token 数几乎无关）被摊到 68 个
+token 上，占比 95%。
+
+先把固定开销测出来（`_w32_prefill_F.py`，单行、p6 的真实 Triton 分页 prefill）：
+
+| T（一次喂多少 token） | 64 | 128 | 256 | 512 | 1024 |
+| --- | --- | --- | --- | --- | --- |
+| 耗时 ms | 31.75 | 31.77 | 32.61 | 41.78 | 57.84 |
+| ms/token | 0.496 | 0.248 | 0.127 | 0.082 | 0.057 |
+
+同样 1024 个 token：一次喂完 **57.84 ms**，分 16 次喂 **542.37 ms**（**9.38×**）。
+反解两项模型 **F ≈ 32.3 ms/次调用、c ≈ 0.025–0.031 ms/token**（T=1024 上零残差）。
+
+> 顺带更正一条我自己的错误假设：p6 的 prefill 换成 Triton 之后，F **没有变小**
+> （32.3 ms，比 p5 的 26 ms 还大）。F 的主体是**框架每层的 Python/ATen 派发**，
+> 与 attention kernel 怎么写几乎无关 —— 所以 p5 的 26 ms 可以放心套到 p6 上。
+
+然后用大块重测这 2×2（48 条同时到达、prompt 中位 512、输出 8–128、`--graph`、
+max_running 16、2048 块）。同一配置跑两轮、顺序相反，取两轮的中位：
+
+| 组 | chunk | 准入 | tok/s（两轮） | 步数 | ITL p50 |
+| --- | --- | --- | --- | --- | --- |
+| A | 2048 | continuous | 413.5 / 469.3 | 172 | 12.3 / 10.7 |
+| B | 2048 | wave | 347.0 / 332.5 | 263 | 10.5 / 10.8 |
+| C | 512 | continuous | 316.8 / 336.2 | 182 | 11.7 / 12.9 |
+| D | 128 | continuous | **108.2 / 183.1** | 259 | **71.0 / 39.5** |
+
+三条结论：
+
+1. **括号的收益要在大块下才出现**：A/B = 441/340 ≈ **1.30×**，而 p5 在 68 token
+   块下只有 1.00–1.05×。机制不是"波次省了 prefill 调用"（本项目的 prefill 是
+   逐条串行的，两种模式下都是 48 次），而是 **波次的尾巴会空槽**：B 用了 263 步、
+   A 只用 172 步，差的 91 步 × ~11 ms ≈ 1.0 s，正好等于两者墙钟之差。
+2. **块越小越贵**：A/C = 1.35×、C/D = 2.3×、A/D ≈ 3.0×；D 的 ITL p50 涨到
+   40–71 ms，因为一次 512 token 的 prompt 被切成 4 次调用，每次都把 decode
+   挡住一个 F（32 ms）。这就是 p5 §M4 里"切 15 块贵 7 倍"的同一条曲线。
+3. **同配置两轮之间的漂移本身就有 6–69%**（D 最明显），所以上表只做组内相对
+   比较，且 A/B、A/C 的差距（1.3–1.35×）大于 A 组自身的漂移（13%）。
+
+> 对照组也踩过坑：`wave` 的第一版把判断写在准入循环**里面**，效果是"每准入
+> 一条就 break"，一波只跑 1 条 —— 48 条请求耗了 **1778 步**、88 tok/s。
+> 它不报错，只是慢，而且"波次本来就慢"听上去完全合理。现在 `_selftest.py`
+> 有一条 `test_admit_mode_wave` 钉住"一波应一次塞满 max_running 条"。
+
 ---
 
 ## 5. 与 vLLM 的五条差异（以及各自的代价）
@@ -418,6 +464,9 @@ bash _w26_docker_fake.sh                      # 无 GPU 镜像：构建+起容�
 bash _w21_docker_probe.sh                     # GPU 容器前置条件自查（本机缺 nvidia toolkit，走 /dev/dxg）
 bash _w30_docker_gpu.sh                       # 真 GPU 镜像：构建 1096 s + 容器内版本/9 节自检+桩引擎（已验）
 bash _w31_gpu_serve.sh                        # 容器里起真引擎，验到 SSE 逐 token（已验，1.4）
+
+~/.venvs/torch/bin/python _w32_prefill_F.py --model "$M"   # 反解 prefill 的 F 与 c（4.7）
+bash _w34c_order.sh                           # 块大小 × 准入模式 2×2，两轮逆序（4.7）
 ```
 
 ### 文件索引
@@ -425,7 +474,7 @@ bash _w31_gpu_serve.sh                        # 容器里起真引擎，验到 S
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
 | `blocks.py` | 355 | 物理块池：refcount、free list、CoW、链式哈希前缀缓存（含增量登记） |
-| `scheduler.py` | 562 | 调度器：准入、chunked prefill 预算、抢占（recompute）、beam fork |
+| `scheduler.py` | 586 | 调度器：准入（continuous/wave）、chunked prefill 预算、抢占（recompute）、beam fork |
 | `runtime.py` | 445 | 生命周期：提交/超时/取消/记账/指标/驱动线程 |
 | `stats.py` | 273 | 分位数、滑动窗口速率、Prometheus 文本渲染 |
 | `workload.py` | 144 | 长度分布（对数正态）、Poisson 到达、生成请求 |
@@ -437,11 +486,16 @@ bash _w31_gpu_serve.sh                        # 容器里起真引擎，验到 S
 | `server.py` | 335 | FastAPI：流式/非流式、`/metrics`、`/v1/stream`、`--engine fake`、预热 |
 | `client.py` | 203 | 异步压测客户端（open/closed loop，读 SSE 计时） |
 | `run_bench.py` | 271 | 到达率→吞吐→尾延迟扫描；`--engine fake` 可无卡跑 |
-| `_selftest.py` | 455 | 纯 Python：分配器/调度/前缀/抢占/CoW/失败路径 |
+| `_selftest.py` | 511 | 纯 Python：分配器/调度/前缀/抢占/波次准入/CoW/失败路径 |
 | `_selftest_runtime.py` | 364 | 纯 Python：SSE 分帧/EOS/取消/超时/异常/指标格式 |
 | `_selftest_kernel.py` | 384 | GPU：9 节（块表/kernel 对拍/prefill causal/int8/图/真模型逐位/int8+图） |
 | `_w27_int8_serving.sh` | 63 | 并发下 fp16 vs int8 的三本账（池/吞吐/ITL/步数） |
 | `_w28_metric_check.py` | 34 | 进程内核对 `/metrics` 分位与逐请求 `ttft_ms` 是否同口径 |
+| `_w32_prefill_F.py` | 142 | 反解 prefill 的固定开销 F 与每 token 成本 c（同 1024 token 的 1 次 vs 16 次） |
+| `_w33_cpu_check.py` | 100 | 用 enq/gpu/wall 三分解尝试判定 F 是 CPU 还是 GPU（含"该方法为何无效"的记录） |
+| `_w34c_order.sh` | 52 | 块大小 × 准入模式 的 2×2，两轮逆序跑，同时打印步数与抢占 |
+| `_w34_bigprefill.sh` | 60 | 96 条 × 1024 token 的突发版 2×2（TTFT 全被排队主导，留作对照） |
+| `_w34b_bigprefill2.sh` | 43 | 48 条 × 512 token 的平衡版 2×2 |
 | `_w26_docker_fake.sh` | 126 | 无 GPU 容器全链路：构建 / 非 root / HEALTHCHECK / SSE / 指标 / 优雅退出 |
 | `_w30_docker_gpu.sh` | 122 | 真 GPU 镜像：组上下文 / 构建 / 容器内版本与 9 节自检 / 桩引擎 |
 | `_w31_gpu_serve.sh` | 119 | 容器内真引擎全链路：`/dev/dxg` 直通、模型挂载、SSE 分帧、指标、退出 |

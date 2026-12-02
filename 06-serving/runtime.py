@@ -42,6 +42,8 @@ class RuntimeConfig:
     max_prefill_tokens: int = 1024
     max_model_len: int = 4096
     policy: str = "fcfs"                  # fcfs | short_first
+    # continuous = 槽一空就补位；wave = 等这一波全部跑完才准入（对照组，见 Scheduler）
+    admit_mode: str = "continuous"
     prefix_cache: bool = True
     default_max_new: int = 128
     eos_token: int | None = None
@@ -69,6 +71,9 @@ class RuntimeConfig:
         if self.max_model_len < self.block_size:
             raise ValueError(
                 f"max_model_len {self.max_model_len} 小于一个块 {self.block_size}")
+        if self.admit_mode not in ("continuous", "wave"):
+            raise ValueError(
+                f"admit_mode 只支持 continuous / wave，收到 {self.admit_mode}")
 
 
 @dataclass
@@ -181,6 +186,7 @@ class ServingRuntime:
             policy=self.cfg.policy,
             prefix_cache=self.cfg.prefix_cache,
             eos_token=self.cfg.eos_token,
+            admit_mode=self.cfg.admit_mode,
         )
         self.metrics = Metrics()
         self._g_running = self.metrics.gauge(

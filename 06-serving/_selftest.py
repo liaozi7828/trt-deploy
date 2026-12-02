@@ -441,12 +441,60 @@ def test_reject_path() -> None:
     print("  OK")
 
 
+def test_admit_mode_wave() -> None:
+    """波次准入：一波塞满、波内不补位。
+
+    这条测试是为一个**真踩过的 bug** 加的：判断写在准入 while 里面时，
+    每准入一条就 break，于是一波只跑 1 条（48 条请求跑了 1778 步，
+    正常应该 172 步）。它不报错、只是慢，所以只有断言"一次准入多少条"能抓住。
+    """
+    head("波次准入（wave）")
+    alloc = BlockAllocator(num_blocks=64, block_size=16)
+    eng = FakeEngine()
+    _BS[0] = alloc.block_size
+
+    # ① 一波应一次塞满 max_running 条
+    s = Scheduler(alloc, max_running=4, max_prefill_tokens=512,
+                  prefix_cache=False, admit_mode="wave")
+    for i in range(1, 7):
+        s.submit(mk(i, 8, 2), now=0.0)
+    s._admit(now=0.0)
+    check(len(s.running) == 4, f"wave 一波应塞满 4 条，实际 {len(s.running)}")
+
+    # ② 波内（running 非空）一条也不准入
+    s._admit(now=0.0)
+    check(len(s.running) == 4, f"波内不应再准入，实际 {len(s.running)}")
+
+    # ③ 这一波跑完后，下一波再进来
+    for _ in range(200):
+        if s.n_active == 0:
+            break
+        s.step(eng, now=0.0)
+    for _ in range(200):
+        if s.n_active == 0:
+            break
+        s.step(eng, now=0.0)
+    check(s.n_active == 0, f"6 条应全部跑完，实际还剩 {s.n_active}")
+    check(len(s.finished) == 6, f"应完成 6 条，实际 {len(s.finished)}")
+
+    # ④ continuous（默认）模式下，槽一空就补位，一次也塞满
+    alloc2 = BlockAllocator(num_blocks=64, block_size=16)
+    s2 = Scheduler(alloc2, max_running=4, max_prefill_tokens=512,
+                   prefix_cache=False, admit_mode="continuous")
+    for i in range(1, 7):
+        s2.submit(mk(i, 8, 2), now=0.0)
+    s2._admit(now=0.0)
+    check(len(s2.running) == 4, f"continuous 一次也应塞满 4 条，实际 {len(s2.running)}")
+    print("  OK")
+
+
 # ---------------------------------------------------------------------------
 def main() -> int:
     tests = [
         test_blocks, test_stats, test_workload, test_basic_schedule,
         test_chunked_budget, test_prefix_cache, test_preempt_recompute,
-        test_admission_control, test_cow_fork, test_reject_path,
+        test_admission_control, test_admit_mode_wave, test_cow_fork,
+        test_reject_path,
     ]
     for t in tests:
         try:

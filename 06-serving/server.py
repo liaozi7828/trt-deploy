@@ -312,6 +312,9 @@ def main(argv=None) -> int:
     ap.add_argument("--max-model-len", type=int, default=4096)
     ap.add_argument("--max-new", type=int, default=128)
     ap.add_argument("--policy", choices=("fcfs", "short_first"), default="fcfs")
+    ap.add_argument("--admit-mode", choices=("continuous", "wave"),
+                    default="continuous",
+                    help="wave = 等一波全跑完再准入（continuous batching 的对照组）")
     ap.add_argument("--graph", action="store_true", help="捕获 decode CUDA Graph")
     ap.add_argument("--kv-dtype", choices=("fp16", "int8"), default="fp16")
     ap.add_argument("--calib-prompt", default=calib_text.CALIB_LONG,
@@ -337,6 +340,7 @@ def main(argv=None) -> int:
                         max_prefill_tokens=args.max_prefill_tokens,
                         max_model_len=args.max_model_len, policy=args.policy,
                         prefix_cache=not args.no_prefix_cache,
+                        admit_mode=args.admit_mode,
                         default_max_new=args.max_new,
                         eos_token=getattr(eng.tokenizer, "eos_token_id", None),
                         request_timeout_s=args.timeout_s)

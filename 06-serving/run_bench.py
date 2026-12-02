@@ -261,6 +261,9 @@ def main(argv=None) -> int:
     ap.add_argument("--max-prefill-tokens", type=int, default=1024)
     ap.add_argument("--max-model-len", type=int, default=4096)
     ap.add_argument("--policy", choices=("fcfs", "short_first"), default="fcfs")
+    ap.add_argument("--admit-mode", choices=("continuous", "wave"),
+                    default="continuous",
+                    help="wave = 等一波全跑完再准入（continuous batching 的对照组）")
     ap.add_argument("--no-prefix-cache", action="store_true")
     # 引擎参数
     ap.add_argument("--model", default="")
@@ -288,12 +291,13 @@ def main(argv=None) -> int:
                         max_running=args.max_running, max_waiting=args.max_waiting,
                         max_prefill_tokens=args.max_prefill_tokens,
                         max_model_len=args.max_model_len, policy=args.policy,
-                        prefix_cache=not args.no_prefix_cache)
+                        prefix_cache=not args.no_prefix_cache,
+                        admit_mode=args.admit_mode)
     cfg.check()
     print(f"引擎：{engine.describe()}")
     print(f"配置：{args.num_blocks} 块 × {args.block_size} token · "
           f"max_running {args.max_running} · policy {args.policy} · "
-          f"prefix_cache {cfg.prefix_cache}")
+          f"admit {args.admit_mode} · prefix_cache {cfg.prefix_cache}")
 
     rows = []
     for q in [float(x) for x in args.qps.split(",") if x.strip()]:

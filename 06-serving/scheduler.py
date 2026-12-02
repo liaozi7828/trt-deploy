@@ -134,6 +134,7 @@ class Scheduler:
         policy: str = "fcfs",
         prefix_cache: bool = True,
         eos_token: int | None = None,
+        admit_mode: str = "continuous",
     ) -> None:
         if max_running <= 0:
             raise ValueError(f"max_running 必须 > 0，收到 {max_running}")
@@ -141,6 +142,9 @@ class Scheduler:
             raise ValueError(f"max_prefill_tokens 必须 > 0，收到 {max_prefill_tokens}")
         if policy not in ("fcfs", "short_first"):
             raise ValueError(f"policy 只支持 fcfs / short_first，收到 {policy}")
+        if admit_mode not in ("continuous", "wave"):
+            raise ValueError(
+                f"admit_mode 只支持 continuous / wave，收到 {admit_mode}")
         self.alloc = alloc
         self.bs = alloc.block_size
         self.max_running = max_running
@@ -150,6 +154,11 @@ class Scheduler:
         self.policy = policy
         self.prefix_cache = prefix_cache
         self.eos_token = eos_token
+        # `wave` 是**对照组**，不是推荐配置：只在"当前没有任何请求在跑"时准入，
+        # 于是负载被切成一个个波次（静态批处理）。它存在的唯一理由是给
+        # continuous batching 一个同进程、同调度器、只差一个判断的基线 ——
+        # 拿"我们开/关"的差去跟别人的绝对值比是没有意义的。
+        self.admit_mode = admit_mode
 
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
@@ -203,6 +212,14 @@ class Scheduler:
         运行中的请求优先，新请求排队等块。为准入而抢占会导致"抢占 A 来准入 B、
         B 又被 A 抢占回来"的抖动，一步也推进不了。
         """
+        # 波次模式：一波没跑完就一个也不放进来。
+        #
+        # 这个判断必须在 while **外面**。第一版放在 while 里面，效果是
+        # "每准入一个就 break"，于是一波只跑 1 条：实测 48 条请求用了 1778 步
+        # （正常 172 步），吞吐掉到 88 tok/s，而我自己先把它当成"波次本来就慢"。
+        # 教训：对照组写错时，它的数字看上去仍然"像个合理的坏结果"。
+        if self.admit_mode == "wave" and self.running:
+            return
         while self.waiting and len(self.running) < self.max_running:
             req = self._peek_next()
             assert req is not None
