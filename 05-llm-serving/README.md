@@ -21,13 +21,15 @@
 | **M0** 基线 | 手写 decode 循环（不用 `generate()`），逐步计时 | 17.4 ms/步、55.6 tok/s | 942 MB ÷ 17.4 ms = **54 GB/s**，只有峰值 384 的 14% → **不是带宽瓶颈** |
 | **M0b–M0c** 诊断 | launch 单价、GEMM 带宽、算子计数 | 裸 launch **8.99 µs**；一次 decode **1851 个算子**、9.21 µs/个；其中 **47% 是 `view`/`transpose` 这种零计算算子**，只有 9% 是矩阵乘 | `1851 × 9.21 = 17.05 ms ≈ ITL 17.04` → **Python 派发就是全部瓶颈**，GPU 只用了 2.76 ms |
 | **M0d–M0e** 三个杠杆 | `torch.compile`（只融合）/ 手动 CUDA Graph | compile **7.33 ms（2.40×）**；手写图 **5.27 ms（3.71×）**，token 逐位一致 | 融合省**算子个数**（1851→约 840），Graph 省**CPU launch** |
-| **M0f** 图 + batch | 一张图跑 1/8/24/48/128 行 | 步时 5.29→8.02 ms，加速比 3.7×→2.6×（下降是 GPU 地板抬起来了） | 模型 `ITL(B) = 2.2 + (942 + 7.875B)/341.8` ms，逐格残差 <3% |
+| **M0f** 图 + batch | 一张图跑 1/8/24/48/128 行 | 步时 **5.93 / 5.85 / 6.39 / 7.36 / 13.58 ms**（每点 3 次独立进程，跨进程离散 0.1%–21%）；吞吐 169 → **9423 tok/s（56×）** | 1→8 行步时**反而低 1.4%**；有效带宽全程只有 144–179 GB/s（峰值的 43%–54%）→ **这一步由每步固定开销主导，不是被字节数压满**（[曲线](itl_curve.png)） |
 | **M1** 静态 batch | 等长请求合批 | batch 8 → 416 tok/s，batch 128 → **3267 tok/s（58.8×）**；ITL 几乎不变 | 加 batch 到显存用尽（74%）都**不会**变成带宽问题 |
 | **M2a** 变长请求 | serial / pad_max / bucket | pad_max **5.09×**、bucket 4.40×（**反而低 14%**） | **decode 阶段"步数"比"填充量"贵得多**（85 步 vs 31 步 → 80 GB vs 29 GB 权重读） |
 | **M2b** 连续批处理 | 逐行 mask（无填充）+ 单张图 + 批量 prefill | 步数 **−25%**、槽位利用率 61→82%，吞吐只 **+5%** | 补位是"一次一条"的 prefill，把省下的步数又还回去了（[报告](m2b_writeup.md)） |
 | **M3** 分页 KV | 块表 + Triton 分页 attention + 整步上图 | 显存 **36.0 → 11.2 MiB（3.2×）**；kernel 比 gather 快 **3.44×**、与连续 KV **打平（1.07×/0.98×）**；整步图 **3.1–3.3×**、48 行 **6559 tok/s** | **分页不是为了更快**；它买的是按需显存与每行独立长度（"能上图"dense 也做得到，M0e 5.27 ms），形状恒定只是顺带的性质（[报告](m3_writeup.md)） |
 | **M4** chunked prefill | 抢占式切块 + `q_len>1` 分页 kernel | 尖峰 **490 → 262 ms（−47%）**，中位数 +10%，新请求 TTFT 0→7 步；1024 token 切 15 块 **59.7 → 430.5 ms** | 切块代价 **99.8% 在"每块一次完整前向"**，attention kernel 只占 0.43 ms（[报告](m4_writeup.md)） |
 | **M5** prefix caching | 块级链式哈希 + refcount + 只登记满块 | 命中 TTFT **94 → 31 ms（3.0×）**，8 条请求总 prefill **2.44×**，token 全一致 | 命中后的 30 ms **就是一次前向的地板**，不是残余计算（[报告](m5_writeup.md)） |
+
+> **撤回一条旧结论。** 这张表早期写过 `ITL(B) = 2.2 + (942 + 7.875B)/341.8 ms`，并称"跨 5 个 batch 逐格残差小于 3%"。2026-12 用 **3 次独立进程**重测后，这条式子复现不出来：5 个点做线性拟合得到的截距是 **−2.28 ms**（每步固定成本为负，物理上不可能），因为真实曲线是**凸的**（1→8 基本不动，128 行涨到 2.29 倍），一条直线穿不过去。旧的两个端点 5.29 / 8.02 ms 今天分别是 5.93 / 13.58 ms。留这条记录是为了说清一件事：**单次运行拟合出来的"模型"不能当模型用**，它可能只是在描述那一次的机器状态。
 
 ---
 
@@ -79,6 +81,7 @@
 4. **绝对值不能当产品数字**：本机 eager 路径被 Python 开销主导，`tok/s` 只适合同一次运行内的相对比较。
 5. **"为什么慢"多数只有分解、没有归因**：WSL2 上 `ncu` / `nsys` / `compute-sanitizer` 全部不可用（CUPTI 初始化失败），像"ITL 从 17.9 涨到 20.2 ms"只能给分解，不能给 kernel 级证据。
 6. **M5 的收益是最好的 workload**：8 条请求共享 512 token 完全相同前缀，真实流量的命中率没测。
+7. **大 batch 的步时只有 20%–30% 的把握**：跨进程重测显示，batch ≤ 24 时 3 次重复离散 0.1%，但 batch 48/128 会到 21%–29%（笔记本卡的时钟与温度在长序列测试里会漂）。所以 `itl_curve.png` 里大 batch 那两个点画的是 min–max 范围，不是标准差。
 
 ---
 
@@ -91,6 +94,7 @@ pip install torch transformers triton
 python m0_baseline.py                      # 基线：17.4 ms/步、55.6 tok/s
 python m0c_count_ops.py                    # 1851 个算子（不需要 CUPTI）
 python m0e_manual_graph.py                 # 手动 CUDA Graph 3.71×
+bash   run_itl_curve.sh                    # 严谨版步时曲线（5 个 batch × 3 次独立进程，约 2 分钟）
 python m1_static_batch.py --batches 1,8,32,128
 bash   run_m2b.sh                          # 连续批处理四组配置 + 图
 python m3d_graph_paged.py --rows 1,8,24,48 # 分页 + 整步上图
@@ -101,7 +105,8 @@ bash   run_m5a.sh                          # prefix caching
 | 文件 | 作用 |
 |---|---|
 | `m0_baseline.py` / `m0b_diagnose.py` / `m0c_count_ops.py` | 基线、launch 单价、算子计数 |
-| `m0d_static_cache.py` / `m0e_manual_graph.py` / `m0f_graph_batch.py` | 三个杠杆与 `ITL(B)` 模型 |
+| `m0d_static_cache.py` / `m0e_manual_graph.py` / `m0f_graph_batch.py` | 三个杠杆与 batch 扫描 |
+| `_itl_probe.py` / `_itl_agg.py` / `_itl_plot.py` | 严谨版步时曲线：单点单进程、3 次重复取中位、出误差棒（[图](itl_curve.png)） |
 | `m1_static_batch.py` / `m2a_ragged.py` / `m2b_continuous.py` | batch 与调度策略 |
 | `m3a_paged.py` / `m3b_paged_attn.py` / `m3c_qwen_paged.py` / `m3d_graph_paged.py` | 分页分配器、Triton kernel、接进模型、上图 |
 | `m4a_mixed.py` / `m4b_paged_prefill.py` / `m4c_qwen_chunk.py` | chunked prefill 三段 |
