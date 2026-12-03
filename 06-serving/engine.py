@@ -101,7 +101,11 @@ class PagedEngine:
         self._qlen = 1
         self._pos0 = 0
         self._active_rows = self.max_rows
-        self._graph = None
+        # 多尺寸图：`{行数: 图}`。单张图的形状在捕获时定死，所以"1 行也要按
+        # max_rows 行算"是单图方案的固有浪费 —— 同卡同负载实测，单行一步
+        # 16 行图 10.28 ms、1 行图 5.20 ms（2.0 倍）。vLLM 启动日志里那句
+        # `Capturing CUDA graphs (decode, FULL): 5/5` 就是同一件事。
+        self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._patch_attention()
 
     # ------------------------------------------------------------------ 池
@@ -284,7 +288,13 @@ class PagedEngine:
             raise ValueError("decode 的四个入参长度必须一致")
         if n > self.max_rows:
             raise ValueError(f"一步 {n} 个请求 > max_rows {self.max_rows}")
-        for i in range(self.max_rows):
+        # 路由：挑"能装下 n 行的最小图"。没有图就退回 max_rows 行的 eager 路径。
+        #   为什么要路由而不是统一按 max_rows 走：图的行数是形状，捕获时定死。
+        #   只用一张 max_rows 图 ⇒ 1 行也要算满 16 行，同卡实测单行一步
+        #   10.28 ms 对 5.20 ms（2.0 倍），等于白扔掉一半算力。
+        size = self._graph_for(n)
+        pad = self.max_rows if size is None else size
+        for i in range(pad):
             if i < n:
                 self._stage_row(i, blocks_list[i], positions[i] + 1, tok=toks[i])
             else:
@@ -292,15 +302,15 @@ class PagedEngine:
                 self._stage_row(i, [self.scratch_block], 1, tok=0)
         self._qlen = 1
         self._pos0 = 0
-        self._active_rows = self.max_rows        # 由 _decode_once 兜底，这里写清意图
-        if self._graph is not None:
-            self._graph.replay()
+        self._active_rows = pad               # 由 _decode_once 兜底，这里写清意图
+        if size is not None:
+            self._graphs[size].replay()
         else:
-            self._decode_once()
+            self._decode_once(rows=pad)
         out = self.tokbuf[:n, 0].tolist()
         return {rid: int(t) for rid, t in zip(rids, out)}
 
-    def _decode_once(self) -> None:
+    def _decode_once(self, rows: int | None = None) -> None:
         # decode 一步的"形状契约"在这里定死，**不靠调用方先设好**。
         #   踩过的坑：int8 标定会先跑一次 prefill，prefill 把 `_active_rows` 设成 1；
         #   之后 `capture()` 直接用 `self.ids`（max_rows 行）捕获，而 patch 里的
@@ -308,13 +318,31 @@ class PagedEngine:
         #       ValueError: seq 的元素数 1 少于行数 16
         #   fp16 没事，因为没标定、`_active_rows` 还是构造时的 max_rows。
         #   所以这三个值属于 "_decode_once 的前置条件"，必须由 _decode_once 自己保证。
+        # `rows` 是这套契约的一部分：多尺寸图里每张图只算自己的行数。
+        r = self.max_rows if rows is None else int(rows)
+        if not 1 <= r <= self.max_rows:
+            raise ValueError(f"_decode_once 的 rows={r} 超出 1..{self.max_rows}")
         self._qlen = 1
         self._pos0 = 0
-        self._active_rows = self.max_rows
+        self._active_rows = r
         with torch.no_grad():
-            out = self.model(input_ids=self.ids, position_ids=self.pos,
+            out = self.model(input_ids=self.ids[:r], position_ids=self.pos[:r],
                              use_cache=False, return_dict=True)
-            self.tokbuf.copy_(out.logits[:, -1, :].argmax(dim=-1, keepdim=True))
+            self.tokbuf[:r].copy_(out.logits[:, -1, :].argmax(dim=-1, keepdim=True))
+
+    def _stage_scratch(self, n: int) -> None:
+        """把前 `n` 行全部指向草稿块 —— 热身在图外真跑，不能拿真块当靶子。"""
+        for i in range(n):
+            self._stage_row(i, [self.scratch_block], 1, tok=0)
+
+    def _graph_for(self, n: int) -> int | None:
+        """能装下 `n` 行的最小图尺寸；没有可用的图返回 None。"""
+        if not self._graphs:
+            return None
+        for s in sorted(self._graphs):
+            if s >= n:
+                return s
+        return None
 
     def _stage_row(self, row: int, blocks: list[int], seq: int,
                    tok: int = 0) -> None:
@@ -335,43 +363,76 @@ class PagedEngine:
         self.pos[row, 0] = int(seq) - 1        # 当前 token 的绝对位置
 
     # ------------------------------------------------------------- CUDA Graph
-    def capture(self) -> None:
-        """把 decode 一步捕获成一张图。
+    @staticmethod
+    def default_graph_sizes(max_rows: int) -> tuple[int, ...]:
+        """默认按 1/2/4/8/…/max_rows 各捕获一张（与 vLLM 的 `5/5` 同一个思路）。
+
+        取 2 的幂而不是每一个行数：内存和捕获时间都省，而路由规则是
+        "最小能装下的尺寸"，最坏情况也只浪费不到 2 倍的算力。
+        """
+        sizes, s = [], 1
+        while s < max_rows:
+            sizes.append(s)
+            s *= 2
+        sizes.append(max_rows)
+        return tuple(sizes)
+
+    def capture(self, sizes: "tuple[int, ...] | list[int] | None" = None) -> None:
+        """把 decode 一步按若干行数分别捕获成图。
 
         必须同时满足三条，否则 replay **不报错但算错**：
-          1. 每次都是 `max_rows` 行（填充行走草稿块）；
+          1. 每张图的行数固定（填充行走草稿块）；
           2. 进图张量地址不变（`block_table/seq/ids/pos/tokbuf` 都是构造时分配的）；
           3. 没有形状依赖（`seq` 只作为值参与运算，不参与 reshape）。
+
+        多尺寸的代价是每张图各占一份显存（本模型约 20 MB/张）与捕获时间
+        （每张一次热身 + 一次捕获），换来的是"不再拿 max_rows 当所有批量的下限"。
         """
-        if self._graph is not None:
+        if self._graphs:
             return
         if self.device.type != "cuda":
             raise RuntimeError(f"CUDA Graph 只能在 cuda 上捕获，当前 {self.device}")
         require_triton()
-        for _ in range(3):            # 热身：Triton JIT 必须在捕获之前完成
-            self._decode_once()
-        torch.cuda.synchronize()
-        # 捕获前的形状自检：图里的行数在捕获那一刻定死，若此时 `_active_rows`
-        # 不是 max_rows，捕获出来的图只算 1 行，replay 时不报错但结果全错。
-        # （int8 标定会留下 _active_rows=1，这个断言就是为了不再靠记忆。）
-        if self._active_rows != self.max_rows:
-            raise RuntimeError(
-                f"捕获前 _active_rows={self._active_rows} != max_rows={self.max_rows}；"
-                "图会只算部分行且 replay 不报错")
-        g = torch.cuda.CUDAGraph()
-        try:
-            with torch.cuda.graph(g):
-                self._decode_once()
-        except Exception as exc:                        # noqa: BLE001
-            raise RuntimeError(
-                "捕获失败。先检查：所有张量地址是否固定、有没有形状依赖、"
-                f"有没有主机同步。\n  原始错误：{type(exc).__name__}: {exc}") from exc
-        torch.cuda.synchronize()
-        self._graph = g
+        want = tuple(sorted(set(int(s) for s in
+                                (sizes if sizes is not None
+                                 else self.default_graph_sizes(self.max_rows)))))
+        if not want:
+            raise ValueError("capture() 的 sizes 不能为空")
+        bad = [s for s in want if not 1 <= s <= self.max_rows]
+        if bad:
+            raise ValueError(f"capture() 的尺寸 {bad} 超出 1..{self.max_rows}")
+        for s in want:
+            for _ in range(3):        # 热身：Triton JIT 必须在捕获之前完成
+                self._stage_scratch(s)   # 热身会在图外真跑，只能写草稿块
+                self._decode_once(rows=s)
+            torch.cuda.synchronize()
+            # 捕获前的形状自检：图里的行数在捕获那一刻定死，若此时 `_active_rows`
+            # 不是 s，捕获出来的图只算部分行，replay 时不报错但结果全错。
+            # （int8 标定会留下 _active_rows=1，这个断言就是为了不再靠记忆。）
+            if self._active_rows != s:
+                raise RuntimeError(
+                    f"捕获 {s} 行图前 _active_rows={self._active_rows} != {s}；"
+                    "图会只算部分行且 replay 不报错")
+            g = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(g):
+                    self._decode_once(rows=s)
+            except Exception as exc:                    # noqa: BLE001
+                raise RuntimeError(
+                    f"捕获 {s} 行图失败。先检查：所有张量地址是否固定、"
+                    "有没有形状依赖、有没有主机同步。"
+                    f"\n  原始错误：{type(exc).__name__}: {exc}") from exc
+            torch.cuda.synchronize()
+            self._graphs[s] = g
+
+    @property
+    def graph_sizes(self) -> tuple[int, ...]:
+        """已捕获的图都覆盖多少行（升序）。"""
+        return tuple(sorted(self._graphs))
 
     @property
     def graph_active(self) -> bool:
-        return self._graph is not None
+        return bool(self._graphs)
 
     # ---------------------------------------------------------------- 量化
     @torch.no_grad()

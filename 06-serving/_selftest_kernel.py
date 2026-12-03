@@ -365,7 +365,10 @@ def main(argv=None) -> int:
         for i in range(1, 4):
             eager8.append(eng8.decode([0], [eager8[-1]], [len(p8) + i - 1],
                                       [list(range(nb8))])[0])
-        eng8.capture()          # ← 标定之后立刻捕获，就是当初崩掉的那个顺序
+        # 这一节只捕获 max_rows 一张图：比较对象是"4 行 eager"，若图按 1 行跑，
+        # 比的就成了"1 行 batch 对 4 行 batch"，GEMM 形状不同，逐位一致不再是
+        # 必然（那不是 bug，是批处理的数值差异）。多尺寸由图 10 节单独验。
+        eng8.capture(sizes=(eng8.max_rows,))   # ← 标定之后立刻捕获，就是当初崩掉的顺序
         check("int8 池在标定之后能捕获 CUDA Graph", eng8.graph_active)
         # 换一段干净块重跑：块的物理内容不能残留上一次的 KV
         blocks2 = list(range(64, 64 + nb8))
@@ -373,6 +376,43 @@ def main(argv=None) -> int:
         for i in range(1, 4):
             g8.append(eng8.decode([0], [g8[-1]], [len(p8) + i - 1], [blocks2])[0])
         check("int8 池：图与 eager 逐位一致", g8 == eager8, f"{g8} vs {eager8}")
+
+    # ---------------------------------------------------------------- 10
+    print("\n=== 10. 多尺寸图：路由规则与逐位一致 ===")
+    # 为什么单独一节：图的行数是**形状**，捕获时定死。只用一张 max_rows 图，
+    # 1 行也要算满 16 行（实测单行 10.28 ms 对 5.20 ms，2.0 倍）。
+    # vLLM 启动日志里的 `Capturing CUDA graphs (decode, FULL): 5/5` 就是同一件事。
+    if torch.cuda.is_available():
+        eng9 = PagedEngine(args.model, num_blocks=256, block_size=16, max_rows=8)
+        # 每行先有真实 KV：4 行、各跑一段 prefill
+        p9 = eng9.tokenizer("多尺寸图的验证需要真实的分页 KV 才有意义。")["input_ids"]
+        nb9 = (len(p9) + eng9.block_size - 1) // eng9.block_size + 1
+        rows_blocks = [list(range(8 * i, 8 * i + nb9)) for i in range(4)]
+        for i in range(4):
+            eng9.prefill(i, p9, 0, rows_blocks[i])
+        check("默认尺寸是 1/2/4/max_rows", eng9.default_graph_sizes(8) == (1, 2, 4, 8),
+              str(eng9.default_graph_sizes(8)))
+        eng9.capture()
+        check("捕获了 4 张图", eng9.graph_sizes == (1, 2, 4, 8), str(eng9.graph_sizes))
+        route = [(n, eng9._graph_for(n)) for n in (1, 2, 3, 4, 5, 8)]
+        check("路由 = 最小能装下的尺寸",
+              route == [(1, 1), (2, 2), (3, 4), (4, 4), (5, 8), (8, 8)], str(route))
+        # 逐位一致：同样的 3 行、同样的输入，图路径 vs eager 路径（都是 3 行 batch）
+        toks9 = [1234, 5678, 9012]
+        pos9 = [len(p9), len(p9), len(p9)]
+        bl9 = [rows_blocks[i] for i in range(3)]
+        t_graph = eng9.decode([0, 1, 2], toks9, pos9, bl9)
+        # eager：把最终会用的 4 行（3 真 + 1 填充）按图路径的规矩摆好再算
+        for i in range(4):
+            if i < 3:
+                eng9._stage_row(i, bl9[i], pos9[i] + 1, tok=toks9[i])
+            else:
+                eng9._stage_row(i, [eng9.scratch_block], 1, tok=0)
+        eng9._decode_once(rows=4)
+        t_eager = eng9.tokbuf[:3, 0].tolist()
+        got = [t_graph[i] for i in range(3)]
+        check("3 行：图（路由到 4 行）与 eager 逐位一致", got == t_eager,
+              f"{got} vs {t_eager}")
 
     print("\n" + "=" * 60)
     if FAILS:

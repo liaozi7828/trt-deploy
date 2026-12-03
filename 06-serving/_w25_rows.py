@@ -6,8 +6,9 @@
   ② "为什么要按 max_rows 补零？图里空槽位不花钱吗？" —— 用 1 行 vs 16 行
      的 graph 步时间直接给出代价，不靠猜。
 
-图的 batch 维在捕获时定死，所以 `capture()` 之后一步永远是 `max_rows` 行；
-1 行的场景只能靠 `max_rows=1` 的引擎去测。这里就建两个引擎，各测两档。
+图的 batch 维在捕获时定死。这个脚本为了把形状钉死，直接建 `max_rows=1` 与
+`max_rows=N` 两个引擎各测一档（而不是靠引擎内部的路由），所以它量的是
+"一张图通吃"的老行为；多尺寸捕获（1/2/4/8/16 各一张）的收益见 `_w25b_multisize.py`。
 
 用法：
   ~/.venvs/torch/bin/python _w25_rows.py --model "$M" [--rows 16] [--steps 20]

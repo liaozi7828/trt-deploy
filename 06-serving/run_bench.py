@@ -117,6 +117,7 @@ def build_engine(args):
                       margin=args.calib_margin)
     if args.graph:
         eng.capture()
+        print(f"  CUDA Graph：{len(eng.graph_sizes)} 张（行数 {list(eng.graph_sizes)}）")
     return eng
 
 
