@@ -95,12 +95,31 @@ if [ "$GPU_OK" = 0 ]; then
 fi
 
 if [ "$GPU_OK" = 1 ]; then
-  echo "-- 3.5 容器内跑 GPU 侧自检（挂宿主 HF 缓存，只读） --"
+  echo "-- 3.5 容器内跑 GPU 侧自检（挂宿主 HF 缓存，只读，带 --model 跑满 10 节） --"
   HF=${HF_CACHE:-$HOME/.cache/huggingface}
-  docker run --rm --device /dev/dxg -v /usr/lib/wsl:/usr/lib/wsl \
-      -v "$HF":/home/app/.cache/huggingface:ro \
-      -e LD_LIBRARY_PATH=/usr/lib/wsl/lib -e HF_HOME=/home/app/.cache/huggingface \
-      --entrypoint python "$IMG" _selftest_kernel.py 2>&1 | tail -12 | sed 's/^/  /'
+  # 带 --model 才跑得起来第 7/8/10 节（真模型 token 对比与多尺寸图路由）。
+  # 容器内的路径要把宿主的 $HF 前缀换成挂载点，所以直接把宿主的路径拿来做替换。
+  QWEN=$(ls -d "$HF"/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/* 2>/dev/null | head -1)
+  if [ -z "$QWEN" ]; then
+    echo "  ⚠️ 找不到 Qwen 快照，跳过容器内 GPU 自检"
+  else
+    CQ=${QWEN/#$HF//home/app/.cache/huggingface}
+    docker run --rm --device /dev/dxg -v /usr/lib/wsl:/usr/lib/wsl \
+        -v "$HF":/home/app/.cache/huggingface:ro \
+        -e LD_LIBRARY_PATH=/usr/lib/wsl/lib -e HF_HOME=/home/app/.cache/huggingface \
+        -e HF_HUB_OFFLINE=1 \
+        --entrypoint python "$IMG" _selftest_kernel.py --model "$CQ" \
+        > /tmp/k10.out 2>&1
+    KRC=$?
+    tail -14 /tmp/k10.out | sed 's/^/  /'
+    NOK=$(grep -c '^  OK' /tmp/k10.out)
+    if [ "$KRC" = 0 ] && grep -q "全部通过" /tmp/k10.out; then
+      echo "  ✅ 容器内 GPU 自检通过（$NOK 项 OK）"
+    else
+      echo "  ❌ 容器内 GPU 自检未通过（退出码 $KRC，$NOK 项 OK）"
+      ALLOK=0
+    fi
+  fi
 fi
 
 echo "== 4. 结论 =="

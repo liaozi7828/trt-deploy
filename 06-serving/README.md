@@ -39,7 +39,7 @@
 
 ### 1.3 需要 GPU 的部分（三个自检脚本，`bash _w14_regress.sh` 一次跑完）
 
-`_selftest_kernel.py` 九节全过，关键值：
+`_selftest_kernel.py` 十节全过（23 项 OK，裸机与容器各一遍），关键值：
 
 | 检查 | 结果 |
 | --- | --- |
@@ -62,7 +62,7 @@
 "decode 一步的形状契约"钉在 `_decode_once()` 里，并在捕获前断言
 `_active_rows == max_rows`：图只会算部分行、且 replay **不报错**，只错数值。
 
-| **真 GPU 镜像**（`Dockerfile`，torch 2.11.0+cu128 + Triton + 真模型） | `_w30_docker_gpu.sh` | 构建 1096 秒、**11.6 GB**；容器内版本三项 + 9 节 GPU 自检全过 |
+| **真 GPU 镜像**（`Dockerfile`，torch 2.11.0+cu128 + Triton + 真模型） | `_w30_docker_gpu.sh` | 构建 1096 秒、**11.6 GB**；容器内版本三项 + **10 节 GPU 自检 23 项全过**（带 `--model`、挂 HF 缓存只读、判退出码） |
 | **容器里的真引擎**（Qwen2.5-0.5B + 分页 KV + CUDA Graph → HTTP） | `_w31_gpu_serve.sh` | **9 秒就绪**；非流式/流式/指标/优雅退出全过（见 1.4） |
 
 **没验过的一件事**：宿主机的 `nvidia-container-toolkit` 没装（`docker run --gpus all`
@@ -124,7 +124,7 @@ docker build -f Dockerfile.fake -t p6-serving:fake \
 docker run --rm -p 8000:8000 p6-serving:fake
 
 # B. 真 GPU 的镜像（torch cu128 + Triton + 真模型，11.6 GB）
-#    已验：本机构建 1096 秒，容器内 9 节 GPU 自检 + 真引擎 HTTP 全链路全过
+#    已验：本机构建 1096 秒，容器内 10 节 GPU 自检 + 真引擎 HTTP 全链路全过
 bash _w30_docker_gpu.sh          # 构建 + 容器内版本/自检/桩引擎；国内自动走阿里云
 bash _w31_gpu_serve.sh           # 在容器里起 Qwen2.5-0.5B + CUDA Graph，验到 SSE 逐 token
 ```
@@ -482,7 +482,7 @@ bash _w27_int8_serving.sh                     # 4.4 的并发 int8 对照（fp16
 # ── 容器 ─────────────────────────────────────────
 bash _w26_docker_fake.sh                      # 无 GPU 镜像：构建+起容器+17 项检查（已验）
 bash _w21_docker_probe.sh                     # GPU 容器前置条件自查（本机缺 nvidia toolkit，走 /dev/dxg）
-bash _w30_docker_gpu.sh                       # 真 GPU 镜像：构建 1096 s + 容器内版本/9 节自检+桩引擎（已验）
+bash _w30_docker_gpu.sh                       # 真 GPU 镜像：构建 1096 s + 容器内版本/10 节自检+桩引擎（已验）
 bash _w31_gpu_serve.sh                        # 容器里起真引擎，验到 SSE 逐 token（已验，1.4）
 
 ~/.venvs/torch/bin/python _w32_prefill_F.py --model "$M"   # 反解 prefill 的 F 与 c（4.7）
@@ -508,7 +508,7 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `run_bench.py` | 271 | 到达率→吞吐→尾延迟扫描；`--engine fake` 可无卡跑 |
 | `_selftest.py` | 511 | 纯 Python：分配器/调度/前缀/抢占/波次准入/CoW/失败路径 |
 | `_selftest_runtime.py` | 364 | 纯 Python：SSE 分帧/EOS/取消/超时/异常/指标格式 |
-| `_selftest_kernel.py` | 384 | GPU：9 节（块表/kernel 对拍/prefill causal/int8/图/真模型逐位/int8+图） |
+| `_selftest_kernel.py` | 426 | GPU：10 节（块表/kernel 对拍/prefill causal/int8/图/真模型逐位/int8+图/多尺寸路由） |
 | `_w27_int8_serving.sh` | 63 | 并发下 fp16 vs int8 的三本账（池/吞吐/ITL/步数） |
 | `_w28_metric_check.py` | 34 | 进程内核对 `/metrics` 分位与逐请求 `ttft_ms` 是否同口径 |
 | `_w32_prefill_F.py` | 142 | 反解 prefill 的固定开销 F 与每 token 成本 c（同 1024 token 的 1 次 vs 16 次） |
@@ -517,7 +517,7 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_w34_bigprefill.sh` | 60 | 96 条 × 1024 token 的突发版 2×2（TTFT 全被排队主导，留作对照） |
 | `_w34b_bigprefill2.sh` | 43 | 48 条 × 512 token 的平衡版 2×2 |
 | `_w26_docker_fake.sh` | 126 | 无 GPU 容器全链路：构建 / 非 root / HEALTHCHECK / SSE / 指标 / 优雅退出 |
-| `_w30_docker_gpu.sh` | 122 | 真 GPU 镜像：组上下文 / 构建 / 容器内版本与 9 节自检 / 桩引擎 |
+| `_w30_docker_gpu.sh` | 146 | 真 GPU 镜像：组上下文 / 构建 / 容器内版本与 10 节自检（判退出码）/ 桩引擎 |
 | `_w31_gpu_serve.sh` | 119 | 容器内真引擎全链路：`/dev/dxg` 直通、模型挂载、SSE 分帧、指标、退出 |
 | `Dockerfile` | 90 | 真 GPU 镜像（torch 2.11.0+cu128 + Triton + gcc，11.6 GB） |
 | `Dockerfile.fake` | 43 | 不含 torch 的镜像外壳（部署面 17 项检查用它） |

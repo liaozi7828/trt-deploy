@@ -378,11 +378,17 @@ def main(argv=None) -> int:
         check("int8 池：图与 eager 逐位一致", g8 == eager8, f"{g8} vs {eager8}")
 
     # ---------------------------------------------------------------- 10
-    print("\n=== 10. 多尺寸图：路由规则与逐位一致 ===")
     # 为什么单独一节：图的行数是**形状**，捕获时定死。只用一张 max_rows 图，
     # 1 行也要算满 16 行（实测单行 10.28 ms 对 5.20 ms，2.0 倍）。
     # vLLM 启动日志里的 `Capturing CUDA graphs (decode, FULL): 5/5` 就是同一件事。
-    if torch.cuda.is_available():
+    # 前置条件：这一节要真模型权重，所以只在给了 --model 时跑；`PagedEngine`
+    # 也必须在这里重新 import —— 上面第 7 节那个 import 在 `if args.model:`
+    # 分支里，函数作用域中它属于局部名，不 import 就报
+    #   UnboundLocalError: cannot access local variable 'PagedEngine'
+    # （容器里第一次跑就撞到了这个；裸机绿是因为裸机总是带 --model）。
+    if args.model and torch.cuda.is_available():
+        print("\n=== 10. 多尺寸图：路由规则与逐位一致 ===")
+        from engine import PagedEngine
         eng9 = PagedEngine(args.model, num_blocks=256, block_size=16, max_rows=8)
         # 每行先有真实 KV：4 行、各跑一段 prefill
         p9 = eng9.tokenizer("多尺寸图的验证需要真实的分页 KV 才有意义。")["input_ids"]
