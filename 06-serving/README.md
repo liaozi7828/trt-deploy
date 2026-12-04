@@ -530,9 +530,9 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_w25b_multisize.py` | 109 | 单尺寸 vs 多尺寸图，同进程交替测每档步时 |
 | `_w40_vllm_bench.py` | 228 | 同一份负载分别打我们与 vLLM（closed/open，双协议） |
 | `vllm-baseline.md` | 127 | 与 vLLM 的同卡对比、五个部署障碍、差距拆解 |
-| `_w44_serve_multi.sh` | 44 | 服务端多尺寸图的三档负载（c=1 / c=8 / qps=8） |
-| `_w45_finalize.sh` | 34 | 提交前四连：纯 Python / GPU 10 节 / 17 项接线 / pyright |
-| `_w46_check10.sh` | 38 | 容器内第 10 节（多尺寸图）是否真的通过 |
+| `_w44_serve_multi.sh` | 39 | 服务端多尺寸图的三档负载（c=1 / c=8 / qps=8） |
+| `_w45_finalize.sh` | 25 | 提交前四连：纯 Python / GPU 10 节 / 17 项接线 / pyright |
+| `_w46_check10.sh` | 46 | 容器内第 10 节（多尺寸图）是否真的通过 |
 | `_w50_pool_dtype.sh` | 48 | 池 dtype：int8 构造即 int8、标定期间临时 fp16、fp16 构造即 fp16 |
 | `_w26_docker_fake.sh` | 132 | 无 GPU 容器全链路：构建 / 非 root / HEALTHCHECK / SSE / 指标 / 优雅退出 |
 | `_w30_docker_gpu.sh` | 145 | 真 GPU 镜像：组上下文 / 构建 / 容器内版本与 10 节自检（判退出码）/ 桩引擎 |
