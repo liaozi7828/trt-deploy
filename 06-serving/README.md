@@ -310,6 +310,16 @@ TTFT p50 373 ms、ITL p50 56.5 ms。**过载时先坏的是排队延迟，不是
    事件循环解析，满负载时"收到第一帧"的时间被它自己的调度推迟了几十毫秒。
    结论：**并发下以服务端指标为准，客户端分位只能用来比相对值**。
 
+**池的 dtype 只由 `kv_dtype` 决定，从构造那一刻就是**（`_w50_pool_dtype.sh` 三条断言）：
+`PagedEngine(kv_dtype="int8")` 构造出来就是 int8 池，`kv_mib()` 与 `describe()` 不会和
+真实占用打架；唯一例外是 `calibrate()` 期间——它临时换成 fp16 池量 absmax（拿 int8 池
+标定等于自己标自己），结束后立刻换回。没标定的 int8 引擎不会静默跑出结果：`_scales()`
+在前向的第一步就抛 `int8 KV 还没标定：先调 engine.calibrate(prompt)`。
+
+这个约束是补上去的。原来 `__init__` 里写死 `self.kv_dtype = "fp16"`，于是"int8 引擎"
+在标定前其实是 fp16 池、却按 int8 报显存账——任何"构造完先看一眼显存"的代码都会被这层
+影子状态骗到（是 `_w50_pool_dtype.sh` 的断言把它逼出来的）。
+
 ### 4.5 桩引擎的调度行为（无卡可复现，`run_bench.py --engine fake`）
 
 | qps | tok/s | TTFT p50 | TTFT p99 | ITL p50 |
@@ -478,6 +488,7 @@ bash _w5_saturate.sh                          # 4.2 的闭环饱和（eager/grap
 bash _w13_incr.sh                             # 4.3 的前缀缓存 A/B
 bash _w27_int8_serving.sh                     # 4.4 的并发 int8 对照（fp16 vs int8）
 ~/.venvs/torch/bin/python _w28_metric_check.py # 核对 /metrics 分位 = 逐请求 ttft_ms
+bash _w50_pool_dtype.sh                       # 池 dtype 三断言（int8 构造即 int8 / 标定临时 fp16 / fp16）
 
 # ── 容器 ─────────────────────────────────────────
 bash _w26_docker_fake.sh                      # 无 GPU 镜像：构建+起容器+17 项检查（已验）
@@ -495,20 +506,20 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | --- | --- | --- |
 | `blocks.py` | 355 | 物理块池：refcount、free list、CoW、链式哈希前缀缓存（含增量登记） |
 | `scheduler.py` | 586 | 调度器：准入（continuous/wave）、chunked prefill 预算、抢占（recompute）、beam fork |
-| `runtime.py` | 445 | 生命周期：提交/超时/取消/记账/指标/驱动线程 |
-| `stats.py` | 273 | 分位数、滑动窗口速率、Prometheus 文本渲染 |
-| `workload.py` | 144 | 长度分布（对数正态）、Poisson 到达、生成请求 |
-| `protocol.py` | 116 | SSE 帧与 OpenAI 响应体（纯函数，可单测） |
+| `runtime.py` | 501 | 生命周期：提交/超时/取消/记账/指标/驱动线程 |
+| `stats.py` | 282 | 分位数、滑动窗口速率、Prometheus 文本渲染 |
+| `workload.py` | 156 | 长度分布（对数正态）、Poisson 到达、生成请求 |
+| `protocol.py` | 129 | SSE 帧与 OpenAI 响应体（纯函数，可单测） |
 | `kvquant.py` | 208 | KV 显存账、per-channel INT8 标定、粒度选择 |
-| `calib_text.py` | 33 | 标定样本（短/长两档 + 长度阈值，附四象限实测表） |
-| `paged_attn.py` | 568 | Triton kernel：decode / decode-int8 / prefill + 写入 + gather 兜底 |
-| `engine.py` | 465 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph + `patch()/unpatch()` |
-| `server.py` | 335 | FastAPI：流式/非流式、`/metrics`、`/v1/stream`、`--engine fake`、预热 |
-| `client.py` | 203 | 异步压测客户端（open/closed loop，读 SSE 计时） |
-| `run_bench.py` | 271 | 到达率→吞吐→尾延迟扫描；`--engine fake` 可无卡跑 |
-| `_selftest.py` | 511 | 纯 Python：分配器/调度/前缀/抢占/波次准入/CoW/失败路径 |
-| `_selftest_runtime.py` | 364 | 纯 Python：SSE 分帧/EOS/取消/超时/异常/指标格式 |
-| `_selftest_kernel.py` | 426 | GPU：10 节（块表/kernel 对拍/prefill causal/int8/图/真模型逐位/int8+图/多尺寸路由） |
+| `calib_text.py` | 46 | 标定样本（短/长两档 + 长度阈值，附四象限实测表） |
+| `paged_attn.py` | 598 | Triton kernel：decode / decode-int8 / prefill + 写入 + gather 兜底 |
+| `engine.py` | 557 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph + `patch()/unpatch()` |
+| `server.py` | 374 | FastAPI：流式/非流式、`/metrics`、`/v1/stream`、`--engine fake`、预热 |
+| `client.py` | 214 | 异步压测客户端（open/closed loop，读 SSE 计时） |
+| `run_bench.py` | 321 | 到达率→吞吐→尾延迟扫描；`--engine fake` 可无卡跑 |
+| `_selftest.py` | 516 | 纯 Python：分配器/调度/前缀/抢占/波次准入/CoW/失败路径 |
+| `_selftest_runtime.py` | 390 | 纯 Python：SSE 分帧/EOS/取消/超时/异常/指标格式 |
+| `_selftest_kernel.py` | 432 | GPU：10 节（块表/kernel 对拍/prefill causal/int8/图/真模型逐位/int8+图/多尺寸路由） |
 | `_w27_int8_serving.sh` | 63 | 并发下 fp16 vs int8 的三本账（池/吞吐/ITL/步数） |
 | `_w28_metric_check.py` | 34 | 进程内核对 `/metrics` 分位与逐请求 `ttft_ms` 是否同口径 |
 | `_w32_prefill_F.py` | 142 | 反解 prefill 的固定开销 F 与每 token 成本 c（同 1024 token 的 1 次 vs 16 次） |
@@ -516,8 +527,15 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_w34c_order.sh` | 52 | 块大小 × 准入模式 的 2×2，两轮逆序跑，同时打印步数与抢占 |
 | `_w34_bigprefill.sh` | 60 | 96 条 × 1024 token 的突发版 2×2（TTFT 全被排队主导，留作对照） |
 | `_w34b_bigprefill2.sh` | 43 | 48 条 × 512 token 的平衡版 2×2 |
-| `_w26_docker_fake.sh` | 126 | 无 GPU 容器全链路：构建 / 非 root / HEALTHCHECK / SSE / 指标 / 优雅退出 |
-| `_w30_docker_gpu.sh` | 146 | 真 GPU 镜像：组上下文 / 构建 / 容器内版本与 10 节自检（判退出码）/ 桩引擎 |
-| `_w31_gpu_serve.sh` | 119 | 容器内真引擎全链路：`/dev/dxg` 直通、模型挂载、SSE 分帧、指标、退出 |
+| `_w25b_multisize.py` | 109 | 单尺寸 vs 多尺寸图，同进程交替测每档步时 |
+| `_w40_vllm_bench.py` | 228 | 同一份负载分别打我们与 vLLM（closed/open，双协议） |
+| `vllm-baseline.md` | 127 | 与 vLLM 的同卡对比、五个部署障碍、差距拆解 |
+| `_w44_serve_multi.sh` | 44 | 服务端多尺寸图的三档负载（c=1 / c=8 / qps=8） |
+| `_w45_finalize.sh` | 34 | 提交前四连：纯 Python / GPU 10 节 / 17 项接线 / pyright |
+| `_w46_check10.sh` | 38 | 容器内第 10 节（多尺寸图）是否真的通过 |
+| `_w50_pool_dtype.sh` | 48 | 池 dtype：int8 构造即 int8、标定期间临时 fp16、fp16 构造即 fp16 |
+| `_w26_docker_fake.sh` | 132 | 无 GPU 容器全链路：构建 / 非 root / HEALTHCHECK / SSE / 指标 / 优雅退出 |
+| `_w30_docker_gpu.sh` | 145 | 真 GPU 镜像：组上下文 / 构建 / 容器内版本与 10 节自检（判退出码）/ 桩引擎 |
+| `_w31_gpu_serve.sh` | 123 | 容器内真引擎全链路：`/dev/dxg` 直通、模型挂载、SSE 分帧、指标、退出 |
 | `Dockerfile` | 90 | 真 GPU 镜像（torch 2.11.0+cu128 + Triton + gcc，11.6 GB） |
-| `Dockerfile.fake` | 43 | 不含 torch 的镜像外壳（部署面 17 项检查用它） |
+| `Dockerfile.fake` | 57 | 不含 torch 的镜像外壳（部署面 17 项检查用它） |

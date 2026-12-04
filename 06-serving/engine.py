@@ -79,14 +79,25 @@ class PagedEngine:
         self.n_kv_heads = int(getattr(cfg, "num_key_value_heads", cfg.num_attention_heads))
         self.head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // self.n_heads))
         self.scale = float(self.head_dim) ** -0.5
-        self.kv_dtype = "fp16"
+        # 这一行就是池的 dtype（`_make_pools` 只看它）。
+        #   原来这里写死 "fp16"，于是 `PagedEngine(kv_dtype="int8")` 构造出来是
+        #   "int8 的引擎 + fp16 的池"：kv_mib() 报 int8 的账（6.1 MiB 级别）、
+        #   实际占的是 fp16 的两倍，直到 calibrate() 的 finally 才切过去。
+        #   任何"构造完、没标定、先看一下显存"的代码都会被这个影子状态骗到
+        #   （`_w50_pool_dtype.sh` 的断言就是这么炸的）。
+        #   现在请求什么就是什么；没标定就前向会在 `_scales` 里明确报错，
+        #   不会静默用 fp16 池跑出 int8 的名字。
+        if kv_dtype not in ("fp16", "int8"):
+            raise ValueError(f"kv_dtype 只支持 fp16 / int8（收到 {kv_dtype!r}）")
+        self.kv_dtype = kv_dtype
 
         self.quant = kvquant.KvQuantConfig(kv_dtype)
         self._k_scale_t: list[torch.Tensor] = []   # 标定后每层一个 (hkv, d) 张量
         self._v_scale_t: list[torch.Tensor] = []   # 同上（V 也是 per-channel）
         self.nb = self.num_blocks + 1                 # +1 = 草稿块
         self.scratch_block = self.num_blocks
-        self.pool_k, self.pool_v = self._make_pools(torch_dtype)
+        self._float_dtype = torch_dtype               # 浮点路径用哪个 dtype（由模型决定）
+        self.pool_k, self.pool_v = self._make_pools()
 
         max_pos = int(getattr(cfg, "max_position_embeddings", 4096))
         self.max_blocks_per_row = min(
@@ -109,8 +120,21 @@ class PagedEngine:
         self._patch_attention()
 
     # ------------------------------------------------------------------ 池
-    def _make_pools(self, torch_dtype: torch.dtype):
-        dtype = torch.int8 if self.kv_dtype == "int8" else torch_dtype
+    def _make_pools(self) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """按 `self.kv_dtype` 决定池的 dtype。
+
+        池的真实 dtype **只看 `self.kv_dtype`**，不看调用者想传什么：
+
+          - `kv_dtype == "int8"`  → int8（存量化后的值，scale 在 `self._k/_v_scale_t`）
+          - 其他                  → `self._float_dtype`（模型自己的 fp16 或 bf16）
+
+        所以标定那段是**先 `self.kv_dtype = "fp16"` 再建池**（要拿到未量化的 K/V
+        去算 absmax，拿 int8 池标定等于自己标自己），标完在 `finally` 里设回
+        `"int8"` 再建一次池。原来这里有个 `torch_dtype` 参数，调用处传 fp16 却
+        （在 int8 模式下）拿到 int8 池，读代码时很像 bug —— 参数删掉，语义只留在
+        `self.kv_dtype` 一处。
+        """
+        dtype = torch.int8 if self.kv_dtype == "int8" else self._float_dtype
         shp = (self.nb, self.block_size, self.n_kv_heads, self.head_dim)
         mk = lambda: torch.zeros(shp, dtype=dtype, device=self.device)  # noqa: E731
         return [mk() for _ in range(self.num_layers)], [mk() for _ in range(self.num_layers)]
@@ -472,8 +496,11 @@ class PagedEngine:
                   f"{calib_text.MIN_TOKENS_HINT}）：per-channel 的 absmax 会被低估，"
                   "真实数据撞到 ±127 钳位时误差会明显变大（实测 10 token 标定时 "
                   "V 的误差 11%、截断率 13%）。用 --calib-prompt 或 margin 兜底。")
+        # 标定必须在**未量化**的池上跑：拿 int8 池标定等于自己标自己（absmax 已经被
+        # 上一轮的 scale 截断过）。所以先切回 fp16 建池、灌一条校准 prompt 跑一次
+        # prefill，再在 finally 里切回 int8 重建池。
         self.kv_dtype = "fp16"
-        self.pool_k, self.pool_v = self._make_pools(torch.float16)
+        self.pool_k, self.pool_v = self._make_pools()
         try:
             need = -(-len(prompt) // self.block_size)
             if need > self.num_blocks:
@@ -508,12 +535,12 @@ class PagedEngine:
                 clip_n += int((v.abs() / vsv > 127.5).sum().item())
                 clip_d += k.numel() + v.numel()
         finally:
-            # 丢掉标定用的 fp16 池，回到 int8 池（`_make_pools` 按 kv_dtype 选 dtype）
+            # 丢掉标定用的 fp16 池，回到 int8 池（`_make_pools` 只看 self.kv_dtype）
             self.pool_k, self.pool_v = [], []
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
             self.kv_dtype = "int8"
-            self.pool_k, self.pool_v = self._make_pools(torch.float16)
+            self.pool_k, self.pool_v = self._make_pools()
         self.quant.calibrate(k_max, v_max, clip_n / max(1, clip_d), margin=margin)
         want = self.n_kv_heads * self.head_dim
         if self.quant.channels != want:
