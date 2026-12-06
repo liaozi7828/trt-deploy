@@ -544,6 +544,21 @@ int main(int argc, char** argv) {
         float nms_ms = 0.0f;      // 提到外层，供"延迟拆解"使用
         {
             const int rep = 20;
+
+            // 候选框的设备副本：setup 时传一次，计时里不再算这次 H2D。
+            // 有了它才能测 "CPU + D2H" —— 候选已经在显存时，CPU 方案的真实成本。
+            constexpr int kMaxCand = 20000;
+            yolo::Detection* d_cand = nullptr;
+            const bool cand_ok =
+                dets.size() <= static_cast<size_t>(kMaxCand) &&
+                cudaMalloc(reinterpret_cast<void**>(&d_cand),
+                           kMaxCand * sizeof(yolo::Detection)) == cudaSuccess;
+            if (cand_ok && !dets.empty()) {
+                cudaMemcpy(d_cand, dets.data(), dets.size() * sizeof(yolo::Detection),
+                           cudaMemcpyHostToDevice);
+            }
+            std::vector<yolo::Detection> h_buf(dets.size());
+
             // CPU 版（nms 会原地排序，所以每次用副本）
             double cpu_ms = timeMsHost([&] {
                 auto c = dets;
@@ -561,6 +576,20 @@ int main(int argc, char** argv) {
             auto gpu_dets = dets;
             auto gpu_kept = yolo::nmsGpu(gpu_dets, args.iou);
 
+            // CPU + D2H：候选已经在显存里，先拷回 host 再算。
+            // 这才是"decode 在 GPU 时，NMS 放 CPU"的真实成本（含一次阻塞 D2H）。
+            double cd_ms = -1.0;
+            if (cand_ok && !dets.empty()) {
+                cd_ms = timeMsHost([&] {
+                    cudaMemcpy(h_buf.data(), d_cand,
+                               h_buf.size() * sizeof(yolo::Detection), cudaMemcpyDeviceToHost);
+                    yolo::nms(h_buf, args.iou);
+                }, rep);
+            }
+
+            // 只跑 IoU 矩阵 kernel：不含任何传输，才和 CPU 纯算同一口径
+            const double kern_ms = yolo::benchIouMatrixGpu(dets, args.iou, 5, rep);
+
             // 一致性校验：GPU 版必须和 CPU 版给出**完全相同**的框
             bool same = (cpu_kept.size() == gpu_kept.size());
             if (same) {
@@ -577,18 +606,33 @@ int main(int argc, char** argv) {
 
             std::printf("  NMS 后         : %zu 个框（iou > %.2f 的被抑制）\n",
                         cpu_kept.size(), args.iou);
-            std::printf("      CPU NMS    : %8.4f ms\n", cpu_ms);
-            std::printf("      GPU NMS    : %8.4f ms   (%+.1f%%)\n", gpu_ms,
-                        100.0 * (gpu_ms - cpu_ms) / (cpu_ms > 1e-9 ? cpu_ms : 1.0));
+            std::printf("      CPU 纯算    : %8.4f ms   （候选在 host，只算 nms()）\n", cpu_ms);
+            std::printf("      GPU 内核    : %8.4f ms   （只跑 IoU kernel，不含传输）\n", kern_ms);
+            std::printf("      GPU 含边界  : %8.4f ms   （2 次 H2D + kernel + sync + D2H）\n", gpu_ms);
+            if (cd_ms >= 0.0) {
+                std::printf("      CPU + D2H   : %8.4f ms   （候选在显存，拷回 host 再算）\n", cd_ms);
+            }
             std::printf("      结果一致   : %s\n", same ? "✅ 完全相同" : "❌ 不一致！");
+            std::printf("      同口径比   : CPU 纯算 %.4f 对 GPU 内核 %.4f，%s\n",
+                        cpu_ms, kern_ms, (kern_ms < cpu_ms ? "GPU 的算法更快" : "CPU 的算法更快"));
+            std::printf("\n      ⚠️  上面几行的口径不同，不能拿任意两行相减就下结论：\n");
+            std::printf("          CPU 纯算不含任何跨边界成本；GPU 含边界含两次 H2D 一次 D2H。\n");
+            std::printf("          候选在 host：比 CPU 纯算 与 GPU 含边界（差别是过路费）。\n");
+            std::printf("          候选在显存：比 CPU + D2H 与 GPU 含边界（这才是部署时的选择）。\n");
+            std::printf("          比算法本身：只用 CPU 纯算 与 GPU 内核 这一对。\n");
 
             kept = args.use_gpu_nms ? gpu_kept : cpu_kept;
 
             // ---- 交叉点扫描：候选数越多，GPU 越值 ----
+            // 四列同一组数据、四种口径；另外用轮转顺序与逐档预热把"谁先跑谁吃亏"变成噪声。
             if (args.bench_nms) {
                 std::printf("\n[交叉点扫描] 不同 conf 阈值下的候选数与耗时\n");
-                std::printf("  %-8s %-8s %-12s %-12s %-14s %-8s\n",
-                            "conf", "候选数", "CPU(ms)", "GPU总(ms)", "GPU内核(ms)", "谁快");
+                std::printf("  口径: CPU算=纯 nms() | GPU内核=只跑 IoU kernel | D2H=只拷回结果 |\n");
+                std::printf("        GPU+边界=H2D+kernel+sync+D2H | CPU+D2H=cpu算 + D2H\n");
+                std::printf("  %-7s %-7s %-10s %-11s %-12s %-9s %-11s %-8s %-10s\n",
+                            "conf", "候选数", "CPU算(ms)", "GPU内核(ms)", "GPU+边界(ms)",
+                            "D2H(ms)", "CPU+D2H(ms)", "算法", "候选在host");
+                int round = 0;
                 for (float c : {0.9f, 0.7f, 0.5f, 0.3f, 0.25f, 0.1f, 0.05f, 0.01f, 0.001f}) {
                     auto d = yolo::decodeV8(raw.data(), num_classes, anchors, c);
                     if (d.empty()) continue;
@@ -596,24 +640,82 @@ int main(int argc, char** argv) {
                     const int n = static_cast<int>(d.size());
                     const int rep = (n > 1000) ? 3 : 20;
 
-                    double c_ms = timeMsHost([&] {
-                        auto cc = d;
-                        yolo::nms(cc, args.iou);
-                    }, rep);
-                    double g_ms = timeMsHost([&] {
-                        auto gg = d;
-                        yolo::nmsGpu(gg, args.iou);
-                    }, rep);
-                    // 只算 kernel：不含传输、不含贪心 —— 用来判断"慢在计算还是慢在搬运"
-                    double k_ms = yolo::benchIouMatrixGpu(d, args.iou, 5, rep);
+                    // 这一档的候选送到显存（setup，不计时）；上一档的数据被覆盖没关系
+                    const bool ok = cand_ok && n <= kMaxCand;
+                    if (ok) {
+                        cudaMemcpy(d_cand, d.data(), n * sizeof(yolo::Detection),
+                                   cudaMemcpyHostToDevice);
+                    }
+                    std::vector<yolo::Detection> buf(static_cast<size_t>(n));
 
-                    std::printf("  %-8.3f %-8d %-12.4f %-12.4f %-14.4f %-8s\n",
-                                c, n, c_ms, g_ms, k_ms, (g_ms < c_ms ? "GPU" : "CPU"));
+                    double c_ms = 0.0, g_ms = 0.0, k_ms = 0.0, cd = 0.0, d2h = 0.0;
+
+                    // 逐档预热：每种路径先跑 2 次，不计时。第一次调用要付 cuBLAS/驱动
+                    // 的首次初始化与显存分配，直接计时会把这段算进这一档。
+                    for (int w = 0; w < 2; ++w) {
+                        auto a = d;
+                        yolo::nms(a, args.iou);
+                        auto b = d;
+                        yolo::nmsGpu(b, args.iou);
+                        if (ok) {
+                            cudaMemcpy(buf.data(), d_cand, n * sizeof(yolo::Detection),
+                                       cudaMemcpyDeviceToHost);
+                        }
+                        (void)yolo::benchIouMatrixGpu(d, args.iou, 5, 1);
+                    }
+
+                    // 轮转顺序：偶数轮 CPU 先，奇数轮 CPU+D2H 先。
+                    // 顺序固定时，"后跑的"总是占便宜（时钟已热、缓存已填），
+                    // 轮转把这份偏差变成噪声，而不是偏袒某一方。
+                    auto t_cpu = [&] {
+                        c_ms = timeMsHost([&] { auto cc = d; yolo::nms(cc, args.iou); }, rep);
+                    };
+                    auto t_cd = [&] {
+                        if (!ok) return;
+                        cd = timeMsHost([&] {
+                            cudaMemcpy(buf.data(), d_cand, n * sizeof(yolo::Detection),
+                                       cudaMemcpyDeviceToHost);
+                            yolo::nms(buf, args.iou);
+                        }, rep);
+                    };
+                    auto t_gpu = [&] {
+                        g_ms = timeMsHost([&] { auto gg = d; yolo::nmsGpu(gg, args.iou); }, rep);
+                    };
+                    auto t_kern = [&] {
+                        k_ms = yolo::benchIouMatrixGpu(d, args.iou, 5, rep);
+                    };
+                    // 只拷回结果、不算 NMS：这一列让"融合路径"的成本可以自己拼
+                    auto t_d2h = [&] {
+                        if (!ok) return;
+                        d2h = timeMsHost([&] {
+                            cudaMemcpy(buf.data(), d_cand, n * sizeof(yolo::Detection),
+                                       cudaMemcpyDeviceToHost);
+                        }, rep);
+                    };
+
+                    if (round % 2 == 0) {
+                        t_cpu(); t_cd(); t_kern(); t_d2h(); t_gpu();
+                    } else {
+                        t_gpu(); t_d2h(); t_kern(); t_cd(); t_cpu();
+                    }
+                    ++round;
+
+                    std::printf("  %-7.3f %-7d %-10.4f %-11.4f %-12.4f %-9.4f %-11.4f %-8s %-10s\n",
+                                c, n, c_ms, k_ms, g_ms, d2h, ok ? cd : -1.0,
+                                (k_ms < c_ms ? "GPU" : "CPU"),
+                                (g_ms < c_ms ? "GPU" : "CPU"));
                 }
                 std::printf("\n  读法：\n");
-                std::printf("    GPU内核 ≪ GPU总  → 瓶颈在\"传输 + 贪心\"，不在计算\n");
-                std::printf("    GPU总 < CPU      → 这个规模下 GPU 值得用\n");
-                std::printf("    n 越大 GPU总 涨得越快（n² 下载），说明设计不可扩展\n");
+                std::printf("    算法   = CPU算 对 GPU内核（两边都不含跨边界成本，n 大时 GPU 才赢）\n");
+                std::printf("    候选在host = CPU算 对 GPU+边界（CPU 一次边界都不用跨，GPU 要三次）\n");
+                std::printf("    融合路径：GPU 侧成本 = GPU内核 + D2H，CPU 侧 = CPU算 + D2H\n");
+                std::printf("              两边的 D2H 一样大 → 这时决策退化成\"谁算得快\"\n");
+                std::printf("    GPU+边界 里有两次 H2D 是 nmsGpu 的接口要求的；decode 与 NMS 在同一张\n");
+                std::printf("    图上时这两次可以省掉，所以那张列只代表\"非融合部署\"\n");
+            }
+            if (d_cand != nullptr) {
+                cudaFree(d_cand);
+                d_cand = nullptr;
             }
         }
 
