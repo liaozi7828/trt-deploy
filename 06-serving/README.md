@@ -1,3 +1,5 @@
+> ← [返回主页](../README.md)　·　**项目⑥ LLM Serving 系统** ｜ [01](../01-resnet50-trt/README.md) · [02](../02-yolov8-trt/README.md) · [03](../03-gpt-trt/README.md) · [04](../04-bev-ops/README.md) · [05](../05-llm-serving/README.md) · [06](README.md)
+
 # p6 · 手写 LLM serving（分页 KV + 连续批处理 + CUDA Graph + int8 KV）
 
 把 p5 里那些"离线 benchmark 脚本"做成**一个有 HTTP 接口、有调度器、有指标、能容器化的服务**。
@@ -8,6 +10,96 @@
 - 环境：Python 3.14.4 · torch 2.11.0+cu128 · triton 3.6.0 · fastapi 0.165.0
 
 ---
+
+## 0. 主线：从 profiling 出发，一步步优化到最终数字
+
+四步，每一步都**先量再改**，最后用同一份负载、同一次运行做对照。三个脚本：
+
+```bash
+PY=~/.venvs/torch/bin/python
+M=~/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775
+$PY _p0_profile.py --model "$M"    # 第 1 步：profile 未优化路径
+$PY _p1_gpu_opt.py --model "$M"    # 第 2 步：按判定做 GPU 优化
+$PY _p2_sched.py   --model "$M"    # 第 3、4 步：调度 profile + 逐级优化
+```
+
+### 0.1 profile：时间花在哪（`_p0_profile.py`）
+
+这台机器的 **CUPTI 不可用**（`CUPTI_ERROR_INVALID_DEVICE`，torch.profiler 的 CUDA
+activity 拿到 0 个事件），读不到每个 kernel 的 GPU 时间。所以用三条互相独立的
+证据交叉：
+
+1. **CPU 侧算子表**：只统计派发（`activities=[CPU]`），CUPTI 坏不坏都能拿；
+2. **阶段墙钟**：prefill / decode 各自同步计时的中位数；
+3. **图消融**：同一段 decode 先 eager 再捕获 CUDA Graph。图消掉的正是"每次调用的
+   固定成本"，于是 `eager − graph` 就是可归因给启动的时间上界，`graph` 那部分才是
+   GPU 真正在算（仍是上界，图里还有 kernel 间隙）。
+
+| 阶段 | 墙钟 | ATen 调用/步 | CPU 派发 | 上图后 | 启动占比 | GPU 利用率 |
+|---|---|---|---|---|---|---|
+| prefill 512 token | **39.99 ms** | 4653 | 32.53 ms | 不适用 | 不适用 | 不适用 |
+| decode 16 行 | **23.07 ms** | 5049 | 18.53 ms | **10.32 ms** | **55.3%** | **43.0%** |
+| decode 1 行 | **22.30 ms** | 5051 | 17.72 ms | **8.05 ms** | **63.9%** | **21.3%** |
+
+**判定**：不是 kernel 内部算得慢，是**五千次调用把 CPU 占死了**——单行 decode 时
+GPU 只有 21.3% 的时间在干活，另外 79% 在等命令。这一条决定了下一步该用图，而不是
+去写 kernel。prefill 里排第一的是 `aten::copy_`（181 次、13.5 ms，全部是往分页池里
+写 KV），第二是 `aten::_local_scalar_dense`（2 次、4.7 ms——就是 `argmax().item()`
+的同步等待）。
+
+### 0.2 GPU 优化：先上图，再减算子（`_p1_gpu_opt.py`）
+
+| arm | 一步 | 相对 eager | greedy token 与 eager 一致 |
+|---|---|---|---|
+| eager | 21.6–23.0 ms | 1.00× | 基准 |
+| + CUDA Graph（多尺寸） | **9.39–9.44 ms** | **2.29–2.45×** | 一致 |
+| + compile 融合后再上图 | **8.47–8.55 ms** | **2.53–2.72×** | 一致 |
+
+（两次独立运行的范围：单次进程内的相对关系稳定，跨运行的绝对值会漂 5% 上下，
+所以只报同一次运行里的比值。）
+
+图是"启动占比 55%–64%"的直接答案；图之后还剩 8.5 ms，5000 个算子之间的间隙仍在
+（每个约 1 µs，合计就是毫秒级），所以第二把工具是**把算子变少**——`torch.compile`
+会把 RMSNorm / RoPE / SiLU-gate / 残差加这些 elementwise 链融掉，再捕获进图，又拿
+10%。**没有为单个算子手写 kernel**：profile 里耗时最高的算子也只占 10% 以内，按
+"低于 2% 不值得动"的同一把尺子，这里该做的是减少数量而不是优化单个；
+分页 attention 的 Triton kernel 本来就在图里（见 §4.1 与自检第 6 节）。
+
+### 0.3 调度侧 profile：GPU 在等谁（`_p2_sched.py` 的 L0）
+
+同一份负载（48 条、prompt 256、输出 64、max_running 16、全部同时到达）下，
+L0（wave 准入 + eager）的 **GPU 利用率只有 50.4%**，每步在 `step_once()` 里花
+30.9 ms——一半时间在等 CPU 发命令，一半在 GPU 上。这就是"GPU 算力过剩、调度
+提交不及时"的直接证据，值得动的是**调度**而不是算子。
+
+### 0.4 调度优化 + 最终对照（同一次运行、同一份负载）
+
+每一级只改一个变量，全部在同一个进程、同一个引擎、同一批请求上跑：
+
+| 级别 | tok/s | 相对上一级 | TTFT p50 / p99 | ITL p50 | 步数 | GPU 利用率 | 前缀命中 |
+|---|---|---|---|---|---|---|---|
+| L0 基线（wave + eager） | 484.6 | — | 2610 / 4795 ms | 23.52 ms | 205 | 50.4% | 0 |
+| L1 +CUDA Graph | **846.6** | **1.75×** | 1579 / 2966 ms | **10.28 ms** | 205 | 65.0% | 0 |
+| L2 +continuous batching | 879.8 | +3.9% | 1541 / 2846 ms | 10.28 ms | **199** | 66.7% | 0 |
+| L3 +前缀缓存 | **905.7** | +2.9% | 1513 / 2726 ms | 10.20 ms | 199 | 63.5% | **6144** |
+| L4 +chunked prefill（128） | 753.3 | **−16.8%** | 2020 / 3472 ms | 10.57 ms | 227 | 60.3% | 6144 |
+
+五级的读法：
+
+- **图拿走大头（1.75×）**，因为它消掉的是"每步 5000 次派发"；步数一步没变（205），
+  变的只是每步成本。
+- **continuous batching 只 +3.9%**：它省的是波次尾巴的空槽，48 条 ÷ 16 槽只有 3 波，
+  尾巴本来就短；它的价值在长尾负载（见 §4.7 的 2×2，那里是 +30%）。
+- **前缀缓存 +2.9%**：48 条里有 32 条命中（6144 token），省的是 prefill；吞吐提升小
+  是因为这份负载的 prefill 只占一小部分，它真正买到的是尾延迟（§4.3 的 p99 6.5×）。
+- **chunked prefill 在这里是负收益（−16.8%）**：块切到 128 后，一步里塞进的 prompt
+  只有 128 token，prefill 次数从 48 涨到 227 步；与本项目 §4.7 的结论一致——**prefill
+  的固定开销 F≈32 ms 远大于一步 decode，切碎调用换不出吞吐**，只有当长 prompt 会把
+  decode 卡住（尖峰）时才值得开。
+
+一句话总结这一条主线：**profile 说"启动占 55%–64%"，于是上图；图上完剩的是算子
+数量，于是融合；算子压完 GPU 仍有 35% 空闲，于是动调度——每一步都是上一步量出来的
+结果，不是照着清单挨个做。**
 
 ## 1. 这份代码验到什么程度
 
@@ -520,6 +612,9 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_selftest.py` | 516 | 纯 Python：分配器/调度/前缀/抢占/波次准入/CoW/失败路径 |
 | `_selftest_runtime.py` | 390 | 纯 Python：SSE 分帧/EOS/取消/超时/异常/指标格式 |
 | `_selftest_kernel.py` | 432 | GPU：10 节（块表/kernel 对拍/prefill causal/int8/图/真模型逐位/int8+图/多尺寸路由） |
+| `_p0_profile.py` | 286 | 第 1 步：未优化路径的 profile（CPU 侧算子表 / 阶段墙钟 / 图消融 / GPU 利用率） |
+| `_p1_gpu_opt.py` | 144 | 第 2 步：eager → 图 → compile+图，三个 arm 同进程，token 逐位对比 |
+| `_p2_sched.py` | 199 | 第 3、4 步：调度侧 profile + L0–L4 逐级优化（同一份负载、同一个引擎） |
 | `_w27_int8_serving.sh` | 63 | 并发下 fp16 vs int8 的三本账（池/吞吐/ITL/步数） |
 | `_w28_metric_check.py` | 34 | 进程内核对 `/metrics` 分位与逐请求 `ttft_ms` 是否同口径 |
 | `_w32_prefill_F.py` | 142 | 反解 prefill 的固定开销 F 与每 token 成本 c（同 1024 token 的 1 次 vs 16 次） |
