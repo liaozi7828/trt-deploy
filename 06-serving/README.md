@@ -132,7 +132,8 @@ L3 又回到 L1 之上。L5 的编译 + 捕获 11 秒，算在计时窗口外。
 2. 打开 `torch.use_deterministic_algorithms(True)` 并设 `CUBLAS_WORKSPACE_CONFIG=:4096:8`
    后，**4 次逐位相同** ⇒ 可复现性可以由外部开关买到，说明不是图的锅；
 3. 裸 `torch.matmul` 与 `F.linear` 在四个真实形状（896→896、896→4864、4864→896、
-   896→151936）上各连跑 60 次：**0/60 次不同** ⇒ 不是 cuBLAS 单算子的确定性；
+   896→151936）上各连跑 60 次：**0/60 次不同**（`_p10_matmul_det.py`）⇒ 不是 cuBLAS
+   单算子的确定性；
 4. 逐层比：`L0.input_layernorm` 的输出两遍**逐位相同**、`L0.attn` 的输出差 6.3e-02
    ⇒ 分叉发生在"写新 token 的 K/V + Triton decode kernel 读池"这一步；把两遍的池
    做 diff，K 有 253 个格子、V 有 736 个格子被改写，集中在 slot=7。
@@ -666,6 +667,7 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_p5_rtdet.py` | 73 | 单请求 vs 八请求：单请求三次完全一致，八请求三次全不同 |
 | `_p7_kernel_det.py` | 81 | 冻结状态连跑同一前向：默认非确定、开 `use_deterministic_algorithms` 后逐位相同 |
 | `_p11_layer_diff.py` | 83 | 逐层比 hidden states，定位到 `L0.attn` 先分叉（层前 norm 逐位相同） |
+| `_p10_matmul_det.py` | 54 | 排除 cuBLAS：`matmul` 与 `F.linear` 四个真实形状各 60 次，0/60 不同 |
 | `_p13_pool_diff.py` | 92 | 两遍之间 KV 池 diff：哪些格子被改写（slot 号、块号、涉及层） |
 | `_w27_int8_serving.sh` | 63 | 并发下 fp16 vs int8 的三本账（池/吞吐/ITL/步数） |
 | `_w28_metric_check.py` | 34 | 进程内核对 `/metrics` 分位与逐请求 `ttft_ms` 是否同口径 |
