@@ -1,0 +1,68 @@
+{
+  "ctx": 384,
+  "rows": [
+    {
+      "rows": 128,
+      "stage": 0.3609,
+      "replay": 16.2612,
+      "tolist": 0.0333,
+      "host": 15.0403,
+      "total_ms": 16.6555,
+      "us_per_row": 130.12
+    },
+    {
+      "rows": 192,
+      "stage": 0.4056,
+      "replay": 22.1146,
+      "tolist": 0.0332,
+      "host": 21.8914,
+      "total_ms": 22.5534,
+      "us_per_row": 117.47
+    },
+    {
+      "rows": 256,
+      "stage": 0.3894,
+      "replay": 32.5506,
+      "tolist": 0.03,
+      "host": 32.887,
+      "total_ms": 32.97,
+      "us_per_row": 128.79
+    },
+    {
+      "rows": 320,
+      "stage": 0.6118,
+      "replay": 42.6199,
+      "tolist": 0.0355,
+      "host": 41.8666,
+      "total_ms": 43.2672,
+      "us_per_row": 135.21
+    },
+    {
+      "rows": 384,
+      "stage": 0.5317,
+      "replay": 49.0218,
+      "tolist": 0.0312,
+      "host": 49.7809,
+      "total_ms": 49.5847,
+      "us_per_row": 129.13
+    },
+    {
+      "rows": 448,
+      "stage": 0.6253,
+      "replay": 61.5256,
+      "tolist": 0.0371,
+      "host": 60.9212,
+      "total_ms": 62.1879,
+      "us_per_row": 138.81
+    },
+    {
+      "rows": 512,
+      "stage": 0.5354,
+      "replay": 74.5895,
+      "tolist": 0.0409,
+      "host": 75.7988,
+      "total_ms": 75.1658,
+      "us_per_row": 146.81
+    }
+  ]
+}

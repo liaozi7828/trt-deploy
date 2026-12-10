@@ -3,6 +3,7 @@
 #
 #   bash run_server.sh
 #   MODEL=~/models/Qwen2.5-0.5B-Instruct bash run_server.sh
+#   MAX_RUNNING=16 NUM_BLOCKS=2048 bash run_server.sh      # 小机器 / 省显存
 #   GRAPH=0 KV_DTYPE=int8 bash run_server.sh
 #
 # 只做四件事：找解释器 → 找模型目录 → 检查依赖 → 起 server.py。
@@ -11,9 +12,11 @@ set -euo pipefail
 
 PY="${PY:-$HOME/.venvs/torch/bin/python}"
 PORT="${PORT:-8000}"
-NUM_BLOCKS="${NUM_BLOCKS:-2048}"
+# 默认容量来自实测（README §0.10）：192 行是"一步吞吐"的拐点，再大每行更贵。
+# 8192 块 ≈ 100 MB，能装下 192 条 ctx<=512 的请求。
+NUM_BLOCKS="${NUM_BLOCKS:-8192}"
 BLOCK_SIZE="${BLOCK_SIZE:-16}"
-MAX_RUNNING="${MAX_RUNNING:-16}"
+MAX_RUNNING="${MAX_RUNNING:-192}"
 KV_DTYPE="${KV_DTYPE:-fp16}"
 GRAPH="${GRAPH:-1}"
 

@@ -35,11 +35,16 @@ from stats import Metrics
 class RuntimeConfig:
     """服务端的容量参数。全部有默认值，CLI 可以覆盖。"""
 
-    num_blocks: int = 2048
+    # 容量默认值来自实测（README §0.10、`_p40_step_scale.py`）：一步的行数从 16
+    # 加到 192，吞吐从 970 涨到 12.4k tok/s；再往上每行反而更贵（192 -> 512 是
+    # 107 -> 147 µs/行），所以默认停在 192 这个拐点上，不是"越大越好"。
+    # 8192 块能同时装下 192 条 ctx<=512 的请求（每条 32 块），只占 100 MB 左右。
+    num_blocks: int = 8192
     block_size: int = 16
-    max_running: int = 16
-    max_waiting: int = 256
+    max_running: int = 192
+    max_waiting: int = 512
     max_prefill_tokens: int = 1024
+    max_prefill_batch: int = 16           # 一次 prefill 前向最多合几行
     max_model_len: int = 4096
     policy: str = "fcfs"                  # fcfs | short_first
     # continuous = 槽一空就补位；wave = 等这一波全部跑完才准入（对照组，见 Scheduler）
@@ -182,6 +187,7 @@ class ServingRuntime:
             max_running=self.cfg.max_running,
             max_waiting=self.cfg.max_waiting,
             max_prefill_tokens=self.cfg.max_prefill_tokens,
+            max_prefill_batch=self.cfg.max_prefill_batch,
             max_model_len=self.cfg.max_model_len,
             policy=self.cfg.policy,
             prefix_cache=self.cfg.prefix_cache,
