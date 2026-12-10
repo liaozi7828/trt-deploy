@@ -49,6 +49,7 @@ V 也一样（per-layer 往返 1.7% vs per-channel 0.40%）。
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -135,6 +136,72 @@ if HAVE_TRITON:
 
         out = acc / l_i
         tl.store(Out + b * s_ob + h * s_oh + offs_d, out.to(tl.float16))
+
+    @triton.jit
+    def _paged_decode_gqa(
+        Q, K, V, BT, SEQ, Out,
+        s_qb, s_qh,                      # Q 的 stride（(rows,hq,d) 连续）
+        s_k_blk, s_k_t, s_k_h,           # K 的 stride
+        s_v_blk, s_v_t, s_v_h,
+        s_bt_b, s_bt_t,
+        s_ob, s_oh,
+        HKV: tl.constexpr, G: tl.constexpr, GP: tl.constexpr,
+        D: tl.constexpr, BS: tl.constexpr, SM_SCALE: tl.constexpr,
+    ):
+        """GQA 共享版 decode：一个 program 算**同一 KV 头的 G 个 query 头**。
+
+        为什么要这一版（`_p33_compose.py` 的实测）：一步 25.7 ms 里注意力占
+        **32.3%**（8.30 ms）。旧 kernel 的 grid 是 `rows × hq`，于是同一行里
+        7 个 query 头各自把同一份 KV 再读一遍 —— 名义字节 50 MB/层，实际要
+        读 7 倍。改成 grid `rows × hkv` 后 K/V 每块只读一次、在寄存器里复用
+        给 G 个 q 头。
+
+        `GP` 是 G 向上取到 2 的幂（tl.arange 的要求），q 的越界头用 mask 读 0，
+        这些列算出来的结果直接丢掉（store 也带 mask）——它们不会污染其他列，
+        因为 softmax 是逐列独立的。
+
+        tl.dot 的形状约束是 M/N/K ≥ 16，所以 GP 至少 16（G=7 时浪费 9 列）。
+        """
+        pid = tl.program_id(0)
+        b = pid // HKV
+        kvh = pid % HKV
+        seq = tl.load(SEQ + b)
+        offs_g = tl.arange(0, GP)
+        offs_d = tl.arange(0, D)
+        gmask = offs_g < G
+        # 第 kvh 个 KV 头对应第 kvh*G .. kvh*G+G-1 个 query 头
+        # （HF 的 GQA 是"连续分组"，与旧 kernel 里 `h * HKV // HQ` 等价）
+        h = kvh * G + offs_g
+        q = tl.load(Q + b * s_qb + h[:, None] * s_qh + offs_d[None, :],
+                    mask=gmask[:, None], other=0.0)              # (GP, D)
+
+        m_i = tl.full([GP], -1e30, tl.float32)
+        l_i = tl.zeros([GP], tl.float32)
+        acc = tl.zeros([GP, D], tl.float32)
+
+        nblk = tl.cdiv(seq, BS)
+        for i in range(0, nblk):
+            blk = tl.load(BT + b * s_bt_b + i * s_bt_t)
+            offs_t = tl.arange(0, BS)
+            kp = i * BS + offs_t
+            k = tl.load(K + blk * s_k_blk + offs_t[:, None] * s_k_t
+                        + kvh * s_k_h + offs_d[None, :])         # (BS, D)
+            s = tl.dot(q, tl.trans(k)) * SM_SCALE                # (GP, BS)
+            s = tl.where(kp[None, :] < seq, s, -1e30)
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.exp(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, 1)
+            v = tl.load(V + blk * s_v_blk + offs_t[:, None] * s_v_t
+                        + kvh * s_v_h + offs_d[None, :])         # (BS, D)
+            # p 转 fp16 只影响最后几位（与 flash attention 同一种折中），
+            # 判据是对拍：`_selftest_kernel` 里和旧 kernel 的 max|diff|
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
+            m_i = m_new
+
+        out = acc / l_i[:, None]
+        tl.store(Out + b * s_ob + h[:, None] * s_oh + offs_d[None, :],
+                 out.to(tl.float16), mask=gmask[:, None])
 
     @triton.jit
     def _paged_decode_q8(
@@ -281,11 +348,27 @@ def _check_row_tensor(name: str, t, rows: int) -> None:
         raise ValueError(f"{name} 的元素数 {t.numel()} 少于行数 {rows}")
 
 
+def _gqa_ok(hq: int, hkv: int, d: int, block_size: int) -> bool:
+    """能不能走 GQA 共享版 kernel（形状约束 + 开关）。
+
+    约束来自 `tl.dot`：M/N/K 都要 ≥ 16，所以 `d`、`block_size` 得够大，
+    `GP` 固定 16；`G` 取 2..16（G=1 是 MHA，共享没意义还白占 16 行）。
+    开关 `PAGED_DECODE_GQA=0` 强制走旧 kernel（A/B 用，见 `_p35_gqa_ab.py`）。
+    """
+    if os.environ.get("PAGED_DECODE_GQA", "1") == "0":
+        return False
+    if hkv <= 0 or hq % hkv:
+        return False
+    g = hq // hkv
+    return 2 <= g <= 16 and d >= 16 and block_size >= 16
+
+
 def paged_decode(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
                  block_table: torch.Tensor, seq: torch.Tensor,
                  block_size: int, scale: float,
                  k_scale: torch.Tensor | None = None,
-                 v_scale: torch.Tensor | None = None) -> torch.Tensor:
+                 v_scale: torch.Tensor | None = None,
+                 _force_gqa: bool | None = None) -> torch.Tensor:
     """一次 decode 的 attention。
 
     q           : (rows, n_q_heads, 1, head_dim) —— 与 HF 的布局一致
@@ -316,6 +399,24 @@ def paged_decode(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
                          block_table, seq, block_size, scale)
         return out.squeeze(2) if squeezed else out
     hkv = pool_k.shape[2]
+    # GQA 共享版：grid 从 rows×hq 降到 rows×hkv，同一份 K/V 只读一次。
+    # A/B 用 `_force_gqa=False` 强制走旧 kernel（见 `_p35_gqa_ab.py`），
+    # 环境变量 `PAGED_DECODE_GQA=0` 是给整条服务用的全局开关。
+    use_gqa = _gqa_ok(hq, hkv, d, block_size) if _force_gqa is None else _force_gqa
+    if use_gqa:
+        g = hq // hkv
+        out = torch.empty_like(q)
+        _paged_decode_gqa[(rows * hkv,)](
+            q, pool_k, pool_v, block_table, seq, out,
+            q.stride(0), q.stride(1),
+            pool_k.stride(0), pool_k.stride(1), pool_k.stride(2),
+            pool_v.stride(0), pool_v.stride(1), pool_v.stride(2),
+            block_table.stride(0), block_table.stride(1),
+            out.stride(0), out.stride(1),
+            HKV=hkv, G=g, GP=16, D=d, BS=block_size, SM_SCALE=scale,
+            num_warps=4,                  # pyright: ignore[reportCallIssue]
+        )
+        return out.squeeze(2) if squeezed else out
     out = torch.empty_like(q)
     grid = (rows * hq,)
     _paged_decode[grid](

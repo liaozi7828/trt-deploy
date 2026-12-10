@@ -18,6 +18,10 @@
 
 from __future__ import annotations
 
+import itertools
+import os
+
+import numpy as np
 import torch
 
 import calib_text
@@ -38,7 +42,8 @@ class PagedEngine:
                  max_rows: int = MAX_BATCH_ROWS_DEFAULT, kv_dtype: str = "fp16",
                  device: str | None = None,
                  torch_dtype: torch.dtype = torch.float16,
-                 attn_implementation: str = "sdpa") -> None:
+                 attn_implementation: str = "sdpa",
+                 fuse_qkv: bool | None = None) -> None:
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         if num_blocks <= 0:
@@ -116,6 +121,12 @@ class PagedEngine:
                                    dtype=torch.int32, pin_memory=True)
         self._sc_cpu = torch.zeros((3, self.max_rows), dtype=torch.int32,
                                    pin_memory=True)
+        # 主机侧的 **numpy 视图**：`_stage_many` 每步要写 max_rows 行的块表，
+        #   走 torch 索引就是每行 5 次 ATen 派发（256 行 = 1280 次，实测
+        #   `_p33_compose.py` 里 staging 占一步的 14.1% = 3.63 ms）。直接写
+        #   这块 pinned 内存的 numpy 视图，单次 ~0.1 µs，并且能整片广播。
+        self._bt_np = self._bt_cpu.numpy()
+        self._sc_np = self._sc_cpu.numpy()
 
         self._qlen = 1
         self._pos0 = 0
@@ -130,6 +141,13 @@ class PagedEngine:
         # 16 行图 10.28 ms、1 行图 5.20 ms（2.0 倍）。vLLM 启动日志里那句
         # `Capturing CUDA graphs (decode, FULL): 5/5` 就是同一件事。
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        # 三个投影（q/k/v）合并成一次 GEMM：k、v 的 N 只有 128（0.5 个 SM 的
+        #   宽度），拆成三次调用时这两次几乎白占一个 kernel 的时间（`_p25`：
+        #   N=128 的 cuBLAS 只有 N=2048 的 ~18%）。合并后是一次 N=1152。
+        #   默认关：先由 `_p38_qkv_ab.py` 在同一进程里 A/B，验证 token 一致再开。
+        env_fuse = os.environ.get("QKV_FUSED", "0") != "0"
+        self._fuse_qkv = env_fuse if fuse_qkv is None else bool(fuse_qkv)
+        self._qkv_w: list[tuple[torch.Tensor, torch.Tensor, list[int]] | None] = []
         self._patch_attention()
         # decode 的入口。默认就是模型本身；`enable_compile_decode()` 会把它换成
         # inductor 编过的版本 —— **只换 decode**：prefill 的序列长度每条请求都不同，
@@ -179,6 +197,30 @@ class PagedEngine:
         """
         eng = self
 
+        # q/k/v 合并成一次 GEMM 的权重（按层）。只在三个投影都是 `nn.Linear`、
+        #   dtype 一致、bias 齐全时才合并 —— 量化权重（int8/自定义 Linear）走原路径。
+        #   `_qkv_w[li] is None` 表示这一层不合并。
+        self._qkv_w = []
+        for layer in self.model.model.layers:
+            a = layer.self_attn
+            ok = (isinstance(a.q_proj, torch.nn.Linear)
+                  and isinstance(a.k_proj, torch.nn.Linear)
+                  and isinstance(a.v_proj, torch.nn.Linear)
+                  and a.q_proj.bias is not None and a.k_proj.bias is not None
+                  and a.v_proj.bias is not None
+                  and a.q_proj.weight.dtype == a.k_proj.weight.dtype
+                  == a.v_proj.weight.dtype)
+            if self._fuse_qkv and ok:
+                w = torch.cat([a.q_proj.weight.detach(), a.k_proj.weight.detach(),
+                               a.v_proj.weight.detach()], dim=0)
+                bb = torch.cat([a.q_proj.bias.detach(), a.k_proj.bias.detach(),
+                                a.v_proj.bias.detach()], dim=0)
+                parts = [a.q_proj.out_features, a.k_proj.out_features,
+                         a.v_proj.out_features]
+                self._qkv_w.append((w, bb, parts))
+            else:
+                self._qkv_w.append(None)
+
         def make_fwd(li: int):
             def fwd(self_attn, hidden_states, position_embeddings=None,
                     attention_mask=None, cache=None, **kw):   # noqa: ARG001
@@ -186,9 +228,21 @@ class PagedEngine:
                     apply_rotary_pos_emb)
                 b, n, _ = hidden_states.shape
                 shape = (b, n, -1, self_attn.head_dim)
-                q = self_attn.q_proj(hidden_states).view(shape).transpose(1, 2)
-                k = self_attn.k_proj(hidden_states).view(shape).transpose(1, 2)
-                v = self_attn.v_proj(hidden_states).view(shape).transpose(1, 2)
+                fused = eng._qkv_w[li]
+                if fused is not None:
+                    # 一次 (b·n, 896) × (896, 1152) 的 GEMM，取代三次
+                    #   （q 896 / k 128 / v 128）。切片是 view（最后一维连续），
+                    #   不额外拷数据。
+                    w, bb, parts = fused
+                    qs, ks_, vs = torch.nn.functional.linear(
+                        hidden_states, w, bb).split(parts, dim=-1)
+                    q = qs.view(shape).transpose(1, 2)
+                    k = ks_.view(shape).transpose(1, 2)
+                    v = vs.view(shape).transpose(1, 2)
+                else:
+                    q = self_attn.q_proj(hidden_states).view(shape).transpose(1, 2)
+                    k = self_attn.k_proj(hidden_states).view(shape).transpose(1, 2)
+                    v = self_attn.v_proj(hidden_states).view(shape).transpose(1, 2)
                 if position_embeddings is not None:
                     q, k = apply_rotary_pos_emb(q, k, *position_embeddings)
 
@@ -467,13 +521,19 @@ class PagedEngine:
         一个 `(3, max_rows)` 缓冲一次拷完。正确性由 `decode()` 的路径统一走这里
         保证 —— 逐行的 `_stage_row` 仍保留给 prefill 的单行入口。
         """
-        bt, sc = self._bt_cpu, self._sc_cpu
-        for i in range(pad):
-            if i < n:
-                blocks, seq, tok = blocks_list[i], int(seqs[i]), int(toks[i])
-            else:
-                # 填充行：写草稿块（不污染真数据）+ seq=1（避免 l_i=0 除零）
-                blocks, seq, tok = [self.scratch_block], 1, 0
+        bt, sc = self._bt_np, self._sc_np
+        # 填充行：整片先写草稿块（一次 numpy 广播，原来要 pad 次 fill_），
+        #   seq=1（不是 0 —— l_i=0 会在 kernel 里除零），token/pos 都不参与输出。
+        bt[:pad] = self.scratch_block
+        sc[0, n:pad] = 1
+        sc[1, n:pad] = 0
+        sc[2, n:pad] = 0
+        # 先把每行的块数收齐（顺手把校验做完），再把所有块铺平成一个连续
+        #   数组：`np.fromiter` 走 C 层循环，比逐行 `np.array(blocks)` 快。
+        lens = np.empty(n, dtype=np.int64)
+        for i in range(n):
+            blocks = blocks_list[i]
+            seq = int(seqs[i])
             if not blocks:
                 raise ValueError(f"第 {i} 行的块表为空")
             if len(blocks) > self.max_blocks_per_row:
@@ -483,15 +543,26 @@ class PagedEngine:
             if need > len(blocks):
                 raise ValueError(f"第 {i} 行 seq={seq} 需要 {need} 块，"
                                  f"只给了 {len(blocks)} 块（调度器漏分配了）")
-            bt[i].fill_(self.scratch_block)
-            bt[i, :len(blocks)] = torch.tensor(blocks, dtype=torch.int32)
-            sc[0, i] = seq
-            sc[1, i] = tok
-            sc[2, i] = seq - 1
-        self.block_table[:pad].copy_(bt[:pad], non_blocking=True)
-        self.seq[:pad].copy_(sc[0, :pad], non_blocking=True)
-        self.ids[:pad, 0].copy_(sc[1, :pad], non_blocking=True)
-        self.pos[:pad, 0].copy_(sc[2, :pad], non_blocking=True)
+            lens[i] = len(blocks)
+        if n:
+            flat = np.fromiter(itertools.chain.from_iterable(blocks_list[:n]),
+                               dtype=np.int32)
+            if lens.min() == lens.max():
+                # 常见情形：每行块数相同（同上下文长度的批），一次 reshape 写回
+                bt[:n, :int(lens[0])] = flat.reshape(n, int(lens[0]))
+            else:
+                off = 0
+                for i in range(n):
+                    w = int(lens[i])
+                    bt[i, :w] = flat[off:off + w]
+                    off += w
+            sc[0, :n] = np.fromiter((int(s) for s in seqs[:n]), np.int32, n)
+            sc[1, :n] = np.fromiter((int(t) for t in toks[:n]), np.int32, n)
+            sc[2, :n] = sc[0, :n] - 1
+        self.block_table[:pad].copy_(self._bt_cpu[:pad], non_blocking=True)
+        self.seq[:pad].copy_(self._sc_cpu[0, :pad], non_blocking=True)
+        self.ids[:pad, 0].copy_(self._sc_cpu[1, :pad], non_blocking=True)
+        self.pos[:pad, 0].copy_(self._sc_cpu[2, :pad], non_blocking=True)
 
     # ------------------------------------------------------------- CUDA Graph
     @staticmethod
