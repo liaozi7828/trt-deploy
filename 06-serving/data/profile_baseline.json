@@ -1,0 +1,202 @@
+{
+  "model": "/home/hjj/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775",
+  "device": "NVIDIA GeForce RTX 5060 Laptop GPU",
+  "prompt_len": 512,
+  "rows": 16,
+  "launch_us": 13.086,
+  "graph_sizes": [
+    1,
+    2,
+    4,
+    8,
+    16
+  ],
+  "graph_util_pct": 47.0,
+  "stages": [
+    {
+      "stage": "prefill(512tok)",
+      "wall_ms": 39.994,
+      "calls": 4653,
+      "cpu_dispatch_ms": 32.53,
+      "gpu_util_pct": null,
+      "top_ops": [
+        {
+          "name": "aten::copy_",
+          "calls": 181,
+          "cpu_ms": 13.533
+        },
+        {
+          "name": "aten::_local_scalar_dense",
+          "calls": 2,
+          "cpu_ms": 4.665
+        },
+        {
+          "name": "aten::mul",
+          "calls": 221,
+          "cpu_ms": 1.995
+        },
+        {
+          "name": "aten::mm",
+          "calls": 97,
+          "cpu_ms": 1.74
+        },
+        {
+          "name": "aten::addmm",
+          "calls": 72,
+          "cpu_ms": 1.583
+        },
+        {
+          "name": "aten::add",
+          "calls": 145,
+          "cpu_ms": 1.336
+        },
+        {
+          "name": "aten::cat",
+          "calls": 50,
+          "cpu_ms": 0.553
+        },
+        {
+          "name": "aten::_index_put_impl_",
+          "calls": 48,
+          "cpu_ms": 0.541
+        },
+        {
+          "name": "aten::mean",
+          "calls": 49,
+          "cpu_ms": 0.486
+        },
+        {
+          "name": "aten::pow",
+          "calls": 49,
+          "cpu_ms": 0.474
+        }
+      ]
+    },
+    {
+      "stage": "decode/16行",
+      "wall_ms": 23.068,
+      "calls": 5049.0,
+      "cpu_dispatch_ms": 18.527,
+      "gpu_util_pct": 43.0,
+      "top_ops": [
+        {
+          "name": "aten::copy_",
+          "calls": 256.0,
+          "cpu_ms": 4.80175
+        },
+        {
+          "name": "aten::mul",
+          "calls": 221.0,
+          "cpu_ms": 1.997125
+        },
+        {
+          "name": "aten::mm",
+          "calls": 97.0,
+          "cpu_ms": 1.787875
+        },
+        {
+          "name": "aten::add",
+          "calls": 145.0,
+          "cpu_ms": 1.317375
+        },
+        {
+          "name": "aten::addmm",
+          "calls": 72.0,
+          "cpu_ms": 1.211625
+        },
+        {
+          "name": "aten::_index_put_impl_",
+          "calls": 48.0,
+          "cpu_ms": 0.55725
+        },
+        {
+          "name": "aten::cat",
+          "calls": 50.0,
+          "cpu_ms": 0.5105
+        },
+        {
+          "name": "aten::mean",
+          "calls": 49.0,
+          "cpu_ms": 0.505125
+        },
+        {
+          "name": "aten::pow",
+          "calls": 49.0,
+          "cpu_ms": 0.486125
+        },
+        {
+          "name": "aten::neg",
+          "calls": 48.0,
+          "cpu_ms": 0.423375
+        }
+      ],
+      "graph_ms": 10.317,
+      "launch_share": 0.553,
+      "busy_share": 0.447,
+      "speedup": 2.236
+    },
+    {
+      "stage": "decode/1行",
+      "wall_ms": 22.298,
+      "calls": 5051.0,
+      "cpu_dispatch_ms": 17.722,
+      "gpu_util_pct": 21.3,
+      "top_ops": [
+        {
+          "name": "aten::copy_",
+          "calls": 256.0,
+          "cpu_ms": 4.941625
+        },
+        {
+          "name": "aten::mul",
+          "calls": 221.0,
+          "cpu_ms": 1.966375
+        },
+        {
+          "name": "aten::mm",
+          "calls": 97.0,
+          "cpu_ms": 1.717
+        },
+        {
+          "name": "aten::add",
+          "calls": 145.0,
+          "cpu_ms": 1.242375
+        },
+        {
+          "name": "aten::addmm",
+          "calls": 72.0,
+          "cpu_ms": 1.12525
+        },
+        {
+          "name": "aten::mean",
+          "calls": 49.0,
+          "cpu_ms": 0.483875
+        },
+        {
+          "name": "aten::cat",
+          "calls": 50.0,
+          "cpu_ms": 0.4825
+        },
+        {
+          "name": "aten::_index_put_impl_",
+          "calls": 48.0,
+          "cpu_ms": 0.472875
+        },
+        {
+          "name": "aten::pow",
+          "calls": 49.0,
+          "cpu_ms": 0.458
+        },
+        {
+          "name": "aten::neg",
+          "calls": 48.0,
+          "cpu_ms": 0.4145
+        }
+      ],
+      "graph_ms": 8.049,
+      "launch_share": 0.639,
+      "busy_share": 0.361,
+      "speedup": 2.77
+    }
+  ]
+}

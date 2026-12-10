@@ -1,0 +1,82 @@
+{
+  "model": "/home/hjj/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775",
+  "rows": 16,
+  "prompt_len": 6,
+  "device": "NVIDIA GeForce RTX 5060 Laptop GPU",
+  "results": {
+    "eager": {
+      "step_ms": 23.018,
+      "tokens": [
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369
+      ]
+    },
+    "graph": {
+      "step_ms": 9.393,
+      "tokens": [
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369
+      ],
+      "sizes": [
+        1,
+        2,
+        4,
+        8,
+        16
+      ],
+      "speedup": 2.451,
+      "tokens_match_eager": true
+    },
+    "graph+compile": {
+      "step_ms": 8.474,
+      "tokens": [
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369,
+        27369
+      ],
+      "speedup": 2.716,
+      "tokens_match_eager": true
+    }
+  }
+}

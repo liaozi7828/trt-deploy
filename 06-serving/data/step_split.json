@@ -1,0 +1,16 @@
+{
+  "requests": 16,
+  "max_running": 16,
+  "steps": 51,
+  "wall_ms": 1134.2,
+  "tok_s": 677.1,
+  "step_ms": 22.24,
+  "decode_calls": 53,
+  "decode_ms_per_call": 10.44,
+  "host_outside_decode_ms": 11.39,
+  "gpu_share_pct": 48.8,
+  "graph_launch_ms": 0.097,
+  "graph_sync_ms": 5.7,
+  "graph_tolist_ms": 6.11,
+  "nvml_calib_pct": 98.6
+}
