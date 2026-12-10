@@ -22,6 +22,9 @@ $PY _p1_gpu_opt.py --model "$M"    # 第 3 步：按判定做 GPU 优化（图 /
 $PY _p2_sched.py   --model "$M"    # 第 4、5 步：调度逐级优化 + 同一份负载上验收
 ```
 
+三个脚本的原始输出留在 `data/profile_baseline.json`、`data/gpu_opt.json`、
+`data/sched_opt.json`（§0.1 到 §0.5 的所有数字都出自这三份，改脚本后可直接重跑对照）。
+
 ### 0.1 profile：时间花在哪（`_p0_profile.py`）
 
 这台机器的 **CUPTI 不可用**（`CUPTI_ERROR_INVALID_DEVICE`，torch.profiler 的 CUDA
