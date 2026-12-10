@@ -23,6 +23,7 @@ profile 的手段（与 GPU 侧同一套思路，只看"谁在等谁"）：
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import statistics
 import subprocess
@@ -107,6 +108,12 @@ def run_level(engine, cfg, items, warmup: int = 2) -> dict:
         k = max(0, min(len(values) - 1, int(round((len(values) - 1) * p / 100.0))))
         return values[k]
 
+    # 输出指纹：逐级优化的不只是速度，**生成的 token 必须一模一样**。
+    digest = hashlib.sha1()
+    for h in done:
+        digest.update(",".join(str(t) for t in h.tokens).encode())
+        digest.update(b"|")
+
     return {
         "wall_s": round(wall, 3),
         "tokens": tokens,
@@ -120,6 +127,7 @@ def run_level(engine, cfg, items, warmup: int = 2) -> dict:
         "e2e_p99": round(pct(e2e, 99), 1),
         "prefix_hit": rt.sched.n_prefix_hit_tokens,
         "preempt": rt.sched.n_preempt,
+        "sig": digest.hexdigest()[:12],
     }
 
 
@@ -186,10 +194,32 @@ def main() -> int:
               f"util {res['gpu_util_pct']:>5.1f}%  host {res['host_step_ms']:>7.0f} ms  "
               f"命中 {res['prefix_hit']}")
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    # ---- L5：decode 走 torch.compile，再捕获图 = 所有优化叠满 ----
+    t0 = time.perf_counter()
+    eng.enable_compile_decode()
+    eng.capture()
+    build_s = time.perf_counter() - t0
+    res = run_level(eng, cfg(admit_mode="continuous", prefix_cache=True), items)
+    res["level"] = "L5 +compile(decode)+图"
+    res["compile_s"] = round(build_s, 1)
+    rows.append(res)
+    print(f"  {res['level']:<22} {res['tok_s']:>7.1f} tok/s  "
+          f"TTFT {res['ttft_p50']:>6.1f}/{res['ttft_p99']:>6.1f} ms  "
+          f"ITL {res['itl_p50']:>5.2f} ms  steps {res['steps']:>4}  "
+          f"util {res['gpu_util_pct']:>5.1f}%  host {res['host_step_ms']:>7.0f} ms  "
+          f"命中 {res['prefix_hit']}  （编译+捕获 {build_s:.0f} s）")
+
+    base_sig = rows[0]["sig"]
+    same = [row["level"] for row in rows if row["sig"] == base_sig]
+    # 逐 token 相同**不是**判据：这个引擎多请求并行时自己就不逐位可复现
+    # （README §0.5 有实测：同一路径连跑两遍吻合率 7%–27%）。这里只记录。
+    print(f"\n输出指纹（仅记录，不作判据，见 README §0.5）："
+          f"{len(same)}/{len(rows)} 级与 L0 相同"
+          f"{'' if len(same) == len(rows) else '：' + str([r['level'] for r in rows if r['sig'] != base_sig])}")
     payload = {"model": args.model, "requests": args.requests,
                "prompt_len": args.prompt_len, "output_len": args.output_len,
                "shared_prefix": SHARED, "levels": rows}
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"结果写入 {args.out}")
     return 0
