@@ -130,6 +130,7 @@ class Scheduler:
         max_running: int = 32,
         max_waiting: int = 1024,
         max_prefill_tokens: int = 512,
+        max_prefill_batch: int = 16,
         max_model_len: int = 4096,
         policy: str = "fcfs",
         prefix_cache: bool = True,
@@ -140,6 +141,8 @@ class Scheduler:
             raise ValueError(f"max_running 必须 > 0，收到 {max_running}")
         if max_prefill_tokens <= 0:
             raise ValueError(f"max_prefill_tokens 必须 > 0，收到 {max_prefill_tokens}")
+        if max_prefill_batch <= 0:
+            raise ValueError(f"max_prefill_batch 必须 > 0，收到 {max_prefill_batch}")
         if policy not in ("fcfs", "short_first"):
             raise ValueError(f"policy 只支持 fcfs / short_first，收到 {policy}")
         if admit_mode not in ("continuous", "wave"):
@@ -150,6 +153,7 @@ class Scheduler:
         self.max_running = max_running
         self.max_waiting = max_waiting
         self.max_prefill_tokens = max_prefill_tokens
+        self.max_prefill_batch = max_prefill_batch
         self.max_model_len = max_model_len
         self.policy = policy
         self.prefix_cache = prefix_cache
@@ -290,6 +294,44 @@ class Scheduler:
             return None, 0, "oom"
         return list(hit_blocks) + self.alloc.alloc(need), hit_tokens, ""
 
+    def _adopt_prefix(self, req: Request, engine) -> None:
+        """给已准入、但一个 token 都还没喂的请求补一次前缀查表。
+
+        为什么需要：`_claim_blocks` 只在准入那一刻查表。同一批请求同时到达时，
+        第 1 步的 token 预算只够 prefill 前几条，共享前缀的块要到第 2 步才登记进
+        缓存 —— 而其余请求那时早已准入、`num_computed` 还是 0。不补查的话它们会
+        把整段共享前缀各算一遍：实测（`_p19_step_host.py`，48 条共享 192 token
+        前缀）12 次 prefill 全是 4 行 × 256 token，prefill 占整段墙钟 54.6%，
+        其中约 3/4 是重复算的共享前缀。
+        """
+        hit_tokens, hit_blocks = self.alloc.match_prefix(req.prompt)
+        if hit_tokens % self.bs != 0:
+            self.alloc.dec_ref(hit_blocks)
+            raise AssertionError(f"前缀命中 {hit_tokens} 不是块对齐")
+        if hit_tokens == len(req.prompt):
+            # 最后一个 token 的 logits 没算过：回退一格让 prefill 再喂一次它，
+            # 与 `_claim_blocks` 的处理保持一致。
+            hit_tokens -= 1
+        if hit_tokens <= 0:
+            if hit_blocks:
+                self.alloc.dec_ref(hit_blocks)
+            return
+        need = self.alloc.blocks_for(len(req.prompt)) - len(hit_blocks)
+        if need > 0 and not self.alloc.can_alloc(need):
+            self.alloc.dec_ref(hit_blocks)
+            return
+        self.alloc.dec_ref(req.blocks)
+        req.blocks = list(hit_blocks) + (self.alloc.alloc(need) if need > 0 else [])
+        req.num_computed = hit_tokens
+        req.prefix_hit = hit_tokens
+        req.n_cached_blocks = hit_tokens // self.bs
+        req.prefix_hash = self.alloc.prefix_hash_state(req.prompt[:hit_tokens])
+        self.n_prefix_hit_tokens += hit_tokens
+        self._events.append(f"补命中 rid={req.rid}（前缀 {hit_tokens}）")
+        adopt = getattr(engine, "adopt_prefix", None)
+        if adopt is not None:
+            adopt(req.rid, req.prompt[:hit_tokens])
+
     # ------------------------------------------------------------------ 抢占
     def _preempt_one(self, now: float, exclude: int, reason: str) -> bool:
         """抢一个正在跑的请求腾出块。选中：优先级最低；同优先级则最近准入。"""
@@ -328,6 +370,13 @@ class Scheduler:
         plan = StepPlan()
 
         self._admit(now, engine)
+        if self.prefix_cache:
+            # 准入那一刻缓存可能还是空的（同一批请求同时到达，谁都还没把块写满）。
+            # 共享前缀的块在第 1 步之后就登记进去了，所以对"一个 token 都还没喂"
+            # 的请求补查一次 —— 不补的话它们会把整段共享前缀重算一遍。
+            for r in list(self.running):
+                if r.state == "running" and r.num_computed == 0 and r.blocks:
+                    self._adopt_prefix(r, engine)
 
         # 1) prefill：给上下文还没填满的请求切片
         budget = min(self.max_prefill_tokens, sum(
@@ -362,16 +411,41 @@ class Scheduler:
             plan.decodes.append(r)
 
         # 3) 执行：prefill 先于 decode（prefill 决定新请求何时出第一个 token）
-        for req, s, e in plan.prefills:
-            if req.state != "running":
-                continue                    # 规划后被抢占了
-            tok = engine.prefill(req.rid, req.fed_tokens[s:e], s, req.blocks)
-            # 只在"上下文填满 且 手上没有待喂 token"时采样。
-            # 重算的请求 prefill 完还有 pending（之前生成过），它该走 decode，
-            # 不能在这里多采一个 —— 否则 out_tokens 会多出一个、不变式当场破。
-            if (tok is not None and req.num_computed >= req.context_len
-                    and req.pending is None):
-                self._on_token(req, tok, now)
+        #    同长度、连续的若干条合成一次 `engine.prefill_rows`：prefill 是算力
+        #    受限的，一次前向读定的权重摊到多行上。不同长度不能合（位置张量
+        #    必须是矩形），所以只把**等长**的连成一段。
+        queued = [x for x in plan.prefills if x[0].state == "running"]
+        limit = min(self.max_prefill_batch,
+                    int(getattr(engine, "max_rows", self.max_prefill_batch)))
+        i = 0
+        while i < len(queued):
+            req, s, e = queued[i]
+            n = e - s
+            j = i + 1
+            while (j < len(queued) and j - i < limit
+                   and queued[j][2] - queued[j][1] == n):
+                j += 1
+            group = queued[i:j]
+            if len(group) == 1:
+                toks = {req.rid: engine.prefill(req.rid, req.fed_tokens[s:e],
+                                                s, req.blocks)}
+            else:
+                toks = engine.prefill_rows(
+                    [g[0].rid for g in group],
+                    [g[0].fed_tokens[g[1]:g[2]] for g in group],
+                    [g[1] for g in group],
+                    [g[0].blocks for g in group])
+            for greq, _, _ in group:
+                if greq.state != "running":     # 规划后被抢占了
+                    continue
+                tok = toks.get(greq.rid)
+                # 只在"上下文填满 且 手上没有待喂 token"时采样。
+                # 重算的请求 prefill 完还有 pending（之前生成过），它该走 decode，
+                # 不能在这里多采一个 —— 否则 out_tokens 会多出一个、不变式当场破。
+                if (tok is not None and greq.num_computed >= greq.context_len
+                        and greq.pending is None):
+                    self._on_token(greq, tok, now)
+            i = j
 
         if plan.decodes:
             # 用 (请求, 待喂的 token) 成对收集：`pending` 是 `int | None`，

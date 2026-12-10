@@ -59,6 +59,15 @@ class FakeEngine:
             self.writes.append((rid, start + i, tok))
         return self.eos if self.eos is not None else 1000 + (start * 7 + rid) % 97
 
+    def prefill_rows(self, rids: list[int], chunks: list[list[int]],
+                     starts: list[int],
+                     blocks_list: list[list[int]]) -> dict[int, int | None]:
+        """批量 prefill 的假实现：逐行走同一个 `prefill`，记账口径不变。"""
+        out: dict[int, int | None] = {}
+        for rid, chunk, start, blocks in zip(rids, chunks, starts, blocks_list):
+            out[rid] = self.prefill(rid, chunk, start, blocks)
+        return out
+
     def decode(self, rids: list[int], toks: list[int], positions: list[int],
                blocks_list: list[list[int]]) -> dict[int, int]:
         self.n_decode_calls += 1

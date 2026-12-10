@@ -87,6 +87,16 @@ class FakeEngine:
                     + self.prefill_ms_per_token * len(chunk)) / 1000.0)
         return self._tok()
 
+    def prefill_rows(self, rids: list[int], chunks: list[list[int]],
+                     starts: list[int],
+                     blocks_list: list[list[int]]) -> dict[int, int]:
+        """批量 prefill：固定开销只付一次，token 部分线性相加。"""
+        self.n_prefill_calls += 1
+        n = sum(len(c) for c in chunks)
+        self.n_prefill_tokens += n
+        time.sleep((self.prefill_fixed_ms + self.prefill_ms_per_token * n) / 1000.0)
+        return {rid: self._tok() for rid in rids}
+
     def decode(self, rids: list[int], toks: list[int], positions: list[int],
                blocks_list: list[list[int]]) -> dict[int, int]:   # noqa: ARG002
         self.n_decode_steps += 1

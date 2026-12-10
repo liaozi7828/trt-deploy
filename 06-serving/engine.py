@@ -22,8 +22,7 @@ import torch
 
 import calib_text
 import kvquant
-from paged_attn import (gather_sdpa, paged_decode, paged_prefill, require_triton,
-                        write_tokens)
+from paged_attn import gather_sdpa, paged_decode, paged_prefill, require_triton
 
 MAX_BATCH_ROWS_DEFAULT = 64
 
@@ -108,9 +107,23 @@ class PagedEngine:
         self.ids = torch.zeros((self.max_rows, 1), dtype=torch.long, device=self.device)
         self.pos = torch.zeros((self.max_rows, 1), dtype=torch.long, device=self.device)
         self.tokbuf = torch.zeros((self.max_rows, 1), dtype=torch.long, device=self.device)
+        # 主机侧暂存（page-locked）：每步只做一次 H2D，而不是每行几次小拷贝。
+        #   一次 decode 要写 max_rows 行的块表/长度/token，逐行写就是
+        #   `max_rows × 5` 次小传输（48 行 = 240 次，每次几十微秒，见
+        #   `_p15_step_split.py` 的 ops 口径）。这里把整张块表在 CPU 上拼好，
+        #   一次 `copy_(non_blocking=True)` 拷过去。
+        self._bt_cpu = torch.zeros((self.max_rows, self.max_blocks_per_row),
+                                   dtype=torch.int32, pin_memory=True)
+        self._sc_cpu = torch.zeros((3, self.max_rows), dtype=torch.int32,
+                                   pin_memory=True)
 
         self._qlen = 1
         self._pos0 = 0
+        # 批量 prefill 用：每行这个 chunk 的起始绝对位置。patch 里当指针读，
+        #   **不能**用 `_pos0` 标量 —— 多行时起点各不相同（chunked prefill 的
+        #   续喂位置 = 已算 token 数，各行并不一致）。
+        self._pos0_rows = torch.zeros((self.max_rows,), dtype=torch.int32,
+                                      device=self.device)
         self._active_rows = self.max_rows
         # 多尺寸图：`{行数: 图}`。单张图的形状在捕获时定死，所以"1 行也要按
         # max_rows 行算"是单图方案的固有浪费 —— 同卡同负载实测，单行一步
@@ -118,6 +131,11 @@ class PagedEngine:
         # `Capturing CUDA graphs (decode, FULL): 5/5` 就是同一件事。
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._patch_attention()
+        # decode 的入口。默认就是模型本身；`enable_compile_decode()` 会把它换成
+        # inductor 编过的版本 —— **只换 decode**：prefill 的序列长度每条请求都不同，
+        # 整模型交给 inductor 会按长度反复重编（每次几十秒），而 decode 只有
+        # 1/2/4/…/max_rows 几种形状，且每一步都要跑。
+        self.decode_model = self.model
 
     # ------------------------------------------------------------------ 池
     def _make_pools(self) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
@@ -203,24 +221,38 @@ class PagedEngine:
                                        vs if pk.dtype == torch.int8 else None)
                     out = out.unsqueeze(2).transpose(1, 2)      # (rows,1,hq,d)
                 else:
-                    # prefill（一次只跑一行）：整段写池，再按块读回来算
-                    write_tokens(pk, pv, eng.block_table, 0, eng._pos0,
-                                 k[0].transpose(0, 1), v[0].transpose(0, 1),
-                                 eng.block_size, ks, vs)
+                    # prefill：**可以多行**（批量 prefill）——一次写完所有行的 KV，
+                    # 然后 paged_prefill 一次算完 (rows, hq, n, d)。
+                    #   写池**不能**逐行调 `write_tokens`：实测 16 行 × 24 层
+                    #   = 384 次小 kernel 要 35.5 ms，占批量 prefill 的 29%
+                    #   （`_p18_prefill_where.py`）。改成和 decode 分支同一种
+                    #   advanced indexing：每层一个 kernel。
+                    rows = b
+                    starts = eng._pos0_rows[:rows]
+                    posn = starts[:, None].long() + torch.arange(
+                        n, device=q.device)[None, :]                   # (rows,n)
+                    blk = eng.block_table[:rows].gather(
+                        1, posn // eng.block_size).long()               # (rows,n)
+                    off = posn % eng.block_size
+                    kk, vv = k.transpose(1, 2), v.transpose(1, 2)       # (rows,n,hkv,d)
                     if pk.dtype == torch.int8:
-                        out = gather_sdpa(q, pk, pv, eng.block_table, eng.seq[:1],
-                                          eng.block_size, eng.scale, ks, vs)
+                        kk = torch.clamp((kk.float() / ks).round(), -127, 127).to(torch.int8)
+                        vv = torch.clamp((vv.float() / vs).round(), -127, 127).to(torch.int8)
+                    pk[blk, off] = kk
+                    pv[blk, off] = vv
+                    if pk.dtype == torch.int8:
+                        out = gather_sdpa(q, pk, pv, eng.block_table,
+                                          eng.seq[:rows], eng.block_size,
+                                          eng.scale, ks, vs)
                     else:
                         # kernel 里 POS / LEN 是**指针**（按行取值），所以必须传张量。
                         # 传 Python int 会被 Triton 当成 int32 标量，报
                         #   Unsupported ptr type triton.language.int32 in `tl.load`
-                        pos0 = torch.tensor([eng._pos0], dtype=torch.int32,
-                                            device=q.device)
-                        length = torch.tensor([eng._pos0 + n], dtype=torch.int32,
-                                              device=q.device)
+                        pos0 = starts.to(torch.int32)
+                        length = (pos0 + n).to(torch.int32)
                         out = paged_prefill(q, pk, pv, eng.block_table, pos0,
                                             length, eng.block_size, eng.scale)
-                    out = out.transpose(1, 2)                   # (1,n,hq,d)
+                    out = out.transpose(1, 2)                   # (rows,n,hq,d)
                 # 两条分支到这里形状同为 (b, n, hq, d)：先并头再压平。
                 #   ⚠️ 顺序不能反：必须 transpose 到 (b,n,hq,d) 再 reshape，
                 #   直接 reshape 会把 (hq,n,d) 当成 (n,hq*d) → 头内维度全错位
@@ -296,10 +328,54 @@ class PagedEngine:
                            device=self.device).view(1, n)
         self._qlen = n
         self._pos0 = start
+        self._pos0_rows[0] = start
         self._active_rows = 1
         out = self.model(input_ids=input_ids, position_ids=pos, use_cache=False,
                          return_dict=True)
         return int(out.logits[0, -1, :].argmax().item())
+
+    @torch.no_grad()
+    def prefill_rows(self, rids: list[int], chunks: list[list[int]],
+                     starts: list[int],
+                     blocks_list: list[list[int]]) -> dict[int, int]:
+        """批量 prefill：`rows` 行一起喂，返回每行最后位置的 argmax。
+
+        为什么值得：prefill 是**算力受限**的，一行一次前向要读一整份权重
+        （fp16 约 1 GB），多行一起喂就把这份读取摊掉了。同进程实测
+        （`_p16_batch_sweep.py`）每次 prefill 约 56.7 ms，而 48 条请求串行
+        prefill ≈ 2.7 s，占整段墙钟一半以上 —— 这是合批 decode 之外更大的那块。
+
+        契约与 `prefill()` 相同，只多一条：**所有 chunk 必须等长**
+        （`position_ids` 要是矩形；调度器按 chunk 长度分组后再调这里）。
+        """
+        rows = len(rids)
+        if rows == 0:
+            return {}
+        if not (rows == len(chunks) == len(starts) == len(blocks_list)):
+            raise ValueError("prefill_rows 的四个入参长度必须一致")
+        if rows > self.max_rows:
+            raise ValueError(f"prefill_rows 的 {rows} 行 > max_rows {self.max_rows}")
+        n = len(chunks[0])
+        if n <= 0:
+            raise ValueError("prefill_rows 的 chunk 不能为空")
+        if any(len(c) != n for c in chunks):
+            raise ValueError("prefill_rows 要求所有 chunk 等长")
+        for i in range(rows):
+            self._stage_row(i, blocks_list[i], starts[i] + n, tok=chunks[i][-1])
+        self._pos0_rows[:rows].copy_(torch.tensor(
+            starts, dtype=torch.int32, device=self.device))
+        input_ids = torch.tensor(chunks, dtype=torch.long, device=self.device)
+        base = torch.tensor(starts, dtype=torch.long,
+                            device=self.device).view(rows, 1)
+        pos = base + torch.arange(n, dtype=torch.long,
+                                  device=self.device).view(1, n)
+        self._qlen = n
+        self._pos0 = int(starts[0])
+        self._active_rows = rows
+        out = self.model(input_ids=input_ids, position_ids=pos, use_cache=False,
+                         return_dict=True)
+        toks = out.logits[:, -1, :].argmax(dim=-1).tolist()
+        return {rid: int(t) for rid, t in zip(rids, toks)}
 
     @torch.no_grad()
     def decode(self, rids: list[int], toks: list[int], positions: list[int],
@@ -318,12 +394,8 @@ class PagedEngine:
         #   10.28 ms 对 5.20 ms（2.0 倍），等于白扔掉一半算力。
         size = self._graph_for(n)
         pad = self.max_rows if size is None else size
-        for i in range(pad):
-            if i < n:
-                self._stage_row(i, blocks_list[i], positions[i] + 1, tok=toks[i])
-            else:
-                # 填充行：写草稿块（不污染真数据）+ seq=1（避免 l_i=0 除零）
-                self._stage_row(i, [self.scratch_block], 1, tok=0)
+        # 一次拷完 pad 行（见 `_stage_many` 的注释：逐行是每步 240 次小 H2D）。
+        self._stage_many(blocks_list, [p + 1 for p in positions], toks, n, pad)
         self._qlen = 1
         self._pos0 = 0
         self._active_rows = pad               # 由 _decode_once 兜底，这里写清意图
@@ -350,8 +422,8 @@ class PagedEngine:
         self._pos0 = 0
         self._active_rows = r
         with torch.no_grad():
-            out = self.model(input_ids=self.ids[:r], position_ids=self.pos[:r],
-                             use_cache=False, return_dict=True)
+            out = self.decode_model(input_ids=self.ids[:r], position_ids=self.pos[:r],
+                                    use_cache=False, return_dict=True)
             self.tokbuf[:r].copy_(out.logits[:, -1, :].argmax(dim=-1, keepdim=True))
 
     def _stage_scratch(self, n: int) -> None:
@@ -385,6 +457,41 @@ class PagedEngine:
         self.seq[row] = int(seq)
         self.ids[row, 0] = int(tok)
         self.pos[row, 0] = int(seq) - 1        # 当前 token 的绝对位置
+
+    def _stage_many(self, blocks_list: list[list[int]], seqs: list[int],
+                    toks: list[int], n: int, pad: int) -> None:
+        """一次写 `pad` 行（前 `n` 行是真数据，其余用草稿块填充）。
+
+        与逐行 `_stage_row` 等价，但把"每行 5 次小 H2D"换成"3 次大 H2D"：
+        块表在 page-locked 的 `_bt_cpu` 上拼好整块再拷，`seq/ids/pos` 打包进
+        一个 `(3, max_rows)` 缓冲一次拷完。正确性由 `decode()` 的路径统一走这里
+        保证 —— 逐行的 `_stage_row` 仍保留给 prefill 的单行入口。
+        """
+        bt, sc = self._bt_cpu, self._sc_cpu
+        for i in range(pad):
+            if i < n:
+                blocks, seq, tok = blocks_list[i], int(seqs[i]), int(toks[i])
+            else:
+                # 填充行：写草稿块（不污染真数据）+ seq=1（避免 l_i=0 除零）
+                blocks, seq, tok = [self.scratch_block], 1, 0
+            if not blocks:
+                raise ValueError(f"第 {i} 行的块表为空")
+            if len(blocks) > self.max_blocks_per_row:
+                raise ValueError(f"第 {i} 行需要 {len(blocks)} 块 > 上限 "
+                                 f"{self.max_blocks_per_row}（检查 block_size 与 max_model_len）")
+            need = -(-seq // self.block_size)
+            if need > len(blocks):
+                raise ValueError(f"第 {i} 行 seq={seq} 需要 {need} 块，"
+                                 f"只给了 {len(blocks)} 块（调度器漏分配了）")
+            bt[i].fill_(self.scratch_block)
+            bt[i, :len(blocks)] = torch.tensor(blocks, dtype=torch.int32)
+            sc[0, i] = seq
+            sc[1, i] = tok
+            sc[2, i] = seq - 1
+        self.block_table[:pad].copy_(bt[:pad], non_blocking=True)
+        self.seq[:pad].copy_(sc[0, :pad], non_blocking=True)
+        self.ids[:pad, 0].copy_(sc[1, :pad], non_blocking=True)
+        self.pos[:pad, 0].copy_(sc[2, :pad], non_blocking=True)
 
     # ------------------------------------------------------------- CUDA Graph
     @staticmethod
@@ -448,6 +555,27 @@ class PagedEngine:
                     f"\n  原始错误：{type(exc).__name__}: {exc}") from exc
             torch.cuda.synchronize()
             self._graphs[s] = g
+
+    def enable_compile_decode(self) -> None:
+        """把 decode 一步换成 inductor 编过的版本（prefill 仍是 eager）。
+
+        图的顺序是硬约束：**先编译、再捕获**。图捕获的是当时那串 kernel，
+        先捕获再换入口，回放的还是旧的（而且旧图还占着显存），所以这里顺手
+        清空 `_graphs`，调用方必须重新 `capture()`。
+
+        为什么只编 decode：prefill 的序列长度每条请求都不同，`dynamic=False`
+        会按长度重编（每次几十秒）；decode 只有 1/2/4/…/max_rows 这几种形状，
+        编一次（每形状一次）就能一直用。实测收益约 10%（见 `_p1_gpu_opt.py`：
+        9.44 ms → 8.55 ms）。
+        """
+        if self.device.type != "cuda":
+            raise RuntimeError(
+                f"torch.compile 只在 cuda 上验证过，当前 {self.device}")
+        if self.decode_model is not self.model:
+            return                       # 已经编过，重复调用没有副作用
+        self.decode_model = torch.compile(  # pyright: ignore[reportAttributeAccessIssue]
+            self.model, mode="default", dynamic=False, fullgraph=False)
+        self._graphs.clear()
 
     @property
     def graph_sizes(self) -> tuple[int, ...]:

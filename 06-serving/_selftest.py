@@ -76,6 +76,15 @@ class FakeEngine:
         kv.extend(tokens)
         return self._bump(tokens[-1]) if tokens else None
 
+    def prefill_rows(self, rids: list[int], chunks: list[list[int]],
+                     starts: list[int],
+                     blocks_list: list[list[int]]) -> dict[int, int | None]:
+        """批量 prefill 的假实现：逐行走同一个 `prefill`，KV 记录仍可核对。"""
+        out: dict[int, int | None] = {}
+        for rid, chunk, start, blocks in zip(rids, chunks, starts, blocks_list):
+            out[rid] = self.prefill(rid, chunk, start, blocks)
+        return out
+
     def decode(self, rids: list[int], toks: list[int], poss: list[int],
                blocks_list: list[list[int]]) -> dict[int, int]:
         self.n_decode_calls += 1

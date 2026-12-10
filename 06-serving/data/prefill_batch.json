@@ -1,0 +1,98 @@
+{
+  "prefix_len": 192,
+  "chunk_len": 64,
+  "rows": {
+    "4": {
+      "ms_single": 85.636,
+      "ms_batch": 25.946,
+      "per_row_single": 21.409,
+      "per_row_batch": 6.487,
+      "speedup": 3.301,
+      "tokens_same": 4,
+      "tokens_single": [
+        13,
+        14,
+        624,
+        82
+      ],
+      "tokens_batch": [
+        13,
+        14,
+        624,
+        82
+      ]
+    },
+    "8": {
+      "ms_single": 170.31,
+      "ms_batch": 36.131,
+      "per_row_single": 21.289,
+      "per_row_batch": 4.516,
+      "speedup": 4.714,
+      "tokens_same": 8,
+      "tokens_single": [
+        13,
+        14,
+        624,
+        82,
+        13,
+        64,
+        72,
+        13
+      ],
+      "tokens_batch": [
+        13,
+        14,
+        624,
+        82,
+        13,
+        64,
+        72,
+        13
+      ]
+    },
+    "16": {
+      "ms_single": 346.248,
+      "ms_batch": 55.136,
+      "per_row_single": 21.64,
+      "per_row_batch": 3.446,
+      "speedup": 6.28,
+      "tokens_same": 16,
+      "tokens_single": [
+        13,
+        14,
+        624,
+        82,
+        13,
+        64,
+        72,
+        13,
+        220,
+        26,
+        417,
+        624,
+        1811,
+        13,
+        76,
+        198
+      ],
+      "tokens_batch": [
+        13,
+        14,
+        624,
+        82,
+        13,
+        64,
+        72,
+        13,
+        220,
+        26,
+        417,
+        624,
+        1811,
+        13,
+        76,
+        198
+      ]
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "rows": 16,
+  "tokens": 64,
+  "ms_total": 56.99,
+  "ms_attn_only": 1.119,
+  "ms_write_only": 34.302,
+  "ms_write_vec": 0.597,
+  "ms_hf_dense": 50.148,
+  "attn_share": 0.02,
+  "write_share": 0.602,
+  "write_vec_share": 0.01,
+  "gemm_floor_ms": 30.021
+}
