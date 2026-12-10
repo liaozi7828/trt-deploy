@@ -35,14 +35,15 @@ from stats import Metrics
 class RuntimeConfig:
     """服务端的容量参数。全部有默认值，CLI 可以覆盖。"""
 
-    # 容量默认值来自实测（README §0.10、`_p40_step_scale.py`）：一步的行数从 16
-    # 加到 192，吞吐从 970 涨到 12.4k tok/s；再往上每行反而更贵（192 -> 512 是
-    # 107 -> 147 µs/行），所以默认停在 192 这个拐点上，不是"越大越好"。
-    # 8192 块能同时装下 192 条 ctx<=512 的请求（每条 32 块），只占 100 MB 左右。
-    num_blocks: int = 8192
+    # 容量默认值来自实测（README §0.10、`_p40_step_scale.py` / `_p23_scale.py`）：
+    #   192 行是一步"每行成本"的拐点（106.7 µs/行），512 行是 147.1 µs/行，
+    #   吞吐 11961 -> 9142 tok/s。但用户要求按 512 开（单卡能装下的上限），
+    #   所以默认给 512 行 + 16384 块（ctx 512 时 512 条刚好，池子约 3 GiB）。
+    #   要回到吞吐最优就显式传 max_running=192 / num_blocks=8192。
+    num_blocks: int = 16384
     block_size: int = 16
-    max_running: int = 192
-    max_waiting: int = 512
+    max_running: int = 512
+    max_waiting: int = 1024
     max_prefill_tokens: int = 1024
     max_prefill_batch: int = 16           # 一次 prefill 前向最多合几行
     max_model_len: int = 4096

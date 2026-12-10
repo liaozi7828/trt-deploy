@@ -12,11 +12,12 @@ set -euo pipefail
 
 PY="${PY:-$HOME/.venvs/torch/bin/python}"
 PORT="${PORT:-8000}"
-# 默认容量来自实测（README §0.10）：192 行是"一步吞吐"的拐点，再大每行更贵。
-# 8192 块 ≈ 100 MB，能装下 192 条 ctx<=512 的请求。
-NUM_BLOCKS="${NUM_BLOCKS:-8192}"
+# 默认容量：512 行 + 16384 块（ctx 512 时 512 条刚好装下，KV 池约 3 GiB）。
+# 想让吞吐回去就显式压到 192 行（每行更便宜，11961 对 9142 tok/s）：
+#   MAX_RUNNING=192 NUM_BLOCKS=8192 bash run_server.sh
+NUM_BLOCKS="${NUM_BLOCKS:-16384}"
 BLOCK_SIZE="${BLOCK_SIZE:-16}"
-MAX_RUNNING="${MAX_RUNNING:-192}"
+MAX_RUNNING="${MAX_RUNNING:-512}"
 KV_DTYPE="${KV_DTYPE:-fp16}"
 GRAPH="${GRAPH:-1}"
 
