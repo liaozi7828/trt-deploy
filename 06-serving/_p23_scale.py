@@ -85,11 +85,14 @@ def calibrate(reps: int = 3, size: int = 2048) -> float:
 
 def run_one(eng, args, rows: int, RuntimeConfig, ServingRuntime, GpuSampler,
             cal: float = 0.0, cal_best: float = 0.0) -> dict:
+    # max_model_len 默认 4096（runtime.py），长上下文实验要通过 --max-model-len 显式放开，
+    # 否则 submit 会报 "prompt 8192 + max_new 32 > max_model_len 4096"。
     cfg = RuntimeConfig(num_blocks=args.num_blocks, block_size=args.block_size,
                         max_running=rows, max_waiting=rows,
                         max_prefill_tokens=args.prefill_tokens,
                         max_prefill_batch=args.prefill_batch,
                         default_max_new=args.output_len,
+                        max_model_len=getattr(args, "max_model_len", 4096),
                         admit_mode="continuous",
                         prefix_cache=not args.no_prefix_cache)
     rt = ServingRuntime(eng, cfg)

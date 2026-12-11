@@ -26,7 +26,7 @@ import torch
 
 import calib_text
 import kvquant
-from paged_attn import gather_sdpa, paged_decode, paged_prefill, require_triton
+from paged_attn import paged_decode, paged_prefill, require_triton
 
 MAX_BATCH_ROWS_DEFAULT = 64
 
@@ -295,9 +295,15 @@ class PagedEngine:
                     pk[blk, off] = kk
                     pv[blk, off] = vv
                     if pk.dtype == torch.int8:
-                        out = gather_sdpa(q, pk, pv, eng.block_table,
-                                          eng.seq[:rows], eng.block_size,
-                                          eng.scale, ks, vs)
+                        # int8 池的 prefill 也走 Triton（`_paged_prefill_q8`）：
+                        # 原来走 `gather_sdpa`（拼 dense + 显式 causal mask），
+                        # 32k 上下文时 32 个 chunk 300 s 都跑不完（fp16 只要
+                        # 4.6 s），int8 因此根本没法用在长上下文。
+                        pos0 = starts.to(torch.int32)
+                        length = (pos0 + n).to(torch.int32)
+                        out = paged_prefill(q, pk, pv, eng.block_table, pos0,
+                                            length, eng.block_size, eng.scale,
+                                            k_scale=ks, v_scale=vs)
                     else:
                         # kernel 里 POS / LEN 是**指针**（按行取值），所以必须传张量。
                         # 传 Python int 会被 Triton 当成 int32 标量，报

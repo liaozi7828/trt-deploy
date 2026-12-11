@@ -1,0 +1,54 @@
+[
+  {
+    "ctx": 384,
+    "ms_fp16": 0.1545,
+    "ms_i8_gqa": 0.1272,
+    "ms_i8_old": 0.2163,
+    "x_i8g_vs_fp16": 1.215,
+    "x_i8g_vs_old": 1.701,
+    "gbps_fp16": 244.3,
+    "gbps_i8_gqa": 148.4,
+    "rel_i8g_vs_fp16": 0.01479,
+    "rel_i8old_vs_fp16": 0.01458,
+    "rel_i8old_vs_i8g": 0.00085
+  },
+  {
+    "ctx": 1024,
+    "ms_fp16": 0.3248,
+    "ms_i8_gqa": 0.2634,
+    "ms_i8_old": 0.5912,
+    "x_i8g_vs_fp16": 1.233,
+    "x_i8g_vs_old": 2.245,
+    "gbps_fp16": 309.9,
+    "gbps_i8_gqa": 191.1,
+    "rel_i8g_vs_fp16": 0.0136,
+    "rel_i8old_vs_fp16": 0.01387,
+    "rel_i8old_vs_i8g": 0.00056
+  },
+  {
+    "ctx": 4096,
+    "ms_fp16": 1.2209,
+    "ms_i8_gqa": 0.885,
+    "ms_i8_old": 2.3568,
+    "x_i8g_vs_fp16": 1.38,
+    "x_i8g_vs_old": 2.663,
+    "gbps_fp16": 329.8,
+    "gbps_i8_gqa": 227.5,
+    "rel_i8g_vs_fp16": 0.01672,
+    "rel_i8old_vs_fp16": 0.01661,
+    "rel_i8old_vs_i8g": 0.0009
+  },
+  {
+    "ctx": 8192,
+    "ms_fp16": 2.3706,
+    "ms_i8_gqa": 1.7319,
+    "ms_i8_old": 4.0676,
+    "x_i8g_vs_fp16": 1.369,
+    "x_i8g_vs_old": 2.349,
+    "gbps_fp16": 339.7,
+    "gbps_i8_gqa": 232.5,
+    "rel_i8g_vs_fp16": 0.02045,
+    "rel_i8old_vs_fp16": 0.02054,
+    "rel_i8old_vs_i8g": 0.00073
+  }
+]

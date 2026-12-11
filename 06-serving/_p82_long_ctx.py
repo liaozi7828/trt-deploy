@@ -43,7 +43,14 @@ def build(model: str, args):
     from engine import PagedEngine
 
     eng = PagedEngine(model, num_blocks=args.num_blocks, block_size=args.block_size,
-                      max_rows=args.max_rows)
+                      max_rows=args.max_rows, kv_dtype=args.kv_dtype)
+    if args.kv_dtype == "int8":
+        # int8 KV 必须先用一段真实文本标定每头每通道的 scale（见 engine.calibrate）。
+        # 标定会在内部临时建一个 fp16 池，结束再切回 int8。
+        import calib_text
+        ids = eng.tokenizer(calib_text.CALIB_LONG)["input_ids"][:args.calib_tokens]
+        eng.calibrate(ids)
+        print(f"[int8] 标定 {len(ids)} token，granularity={eng.quant.granularity}", flush=True)
     if args.skip_graph:
         return eng, 0.0
     sizes = tuple(sorted({s for s in (1, 2, 4, 8, 16, 32, args.max_rows) if s <= args.max_rows}))
@@ -195,6 +202,10 @@ def main() -> int:
     ap.add_argument("--num-blocks", type=int, default=16384)
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--max-rows", type=int, default=32)
+    ap.add_argument("--kv-dtype", choices=["fp16", "int8"], default="fp16",
+                    help="int8 会把每块 KV 从 192 KiB 压到 96 KiB（容量 ×2，字节减半）")
+    ap.add_argument("--calib-tokens", type=int, default=2048,
+                    help="int8 标定用的 token 数（越多越稳，1024–4096）")
     ap.add_argument("--max-model-len", type=int, default=32768)
     ap.add_argument("--lengths", default="512,1024,2048,4096,8192,16384")
     ap.add_argument("--length", type=int, default=4096)

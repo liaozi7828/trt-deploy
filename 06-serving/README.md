@@ -755,6 +755,88 @@ $PY _p82_long_ctx.py --model "$M" --mode ctx --lengths 32760 --num-blocks 40960 
     --max-model-len 32776 --tag long_ctx_over                               # 超卖：522 s 出 0 个 token
 ```
 
+### 0.13 把 KV 压成 int8：容量 ×2，短上下文持平，长上下文要并发才有收益（`_p83`–`_p86`）
+
+§0.12 的结论里有一条："32k 的 ITL 斜率不是带宽，是 kernel 的串行循环。"这一节把另一半做完：
+把 KV 存成 int8，让注意力真正要搬的字节减半。原来的 int8 池不慢在精度，而慢在两条路径都不对：
+
+- **decode** 走的是"每行每头一个 program、标量归约"的旧 kernel（`_paged_decode_q8`），
+  比 fp16 GQA 还慢 0.35–0.69×（§0.9 实测）；
+- **prefill** 干脆没有 kernel —— 拼 dense KV + 显式 causal mask 走 torch SDPA，
+  32k 单条 **300 s 跑不完**（墙钟 354.7 s，一个 token 都没出来）。
+
+#### 一、两个 kernel
+
+| 路径 | 之前 | 之后 |
+|---|---|---|
+| decode（int8） | `_paged_decode_q8`：grid = rows×14，逐头读 int8 + 标量归约 | `_paged_decode_q8_gqa`：grid = rows×2，一个 program 服务同一 KV 头的 7 个 query 头 |
+| prefill（int8 池） | `gather_sdpa`：拼 dense + 显式 causal mask + SDPA | `_paged_prefill_q8`：flash 式 online softmax，直接读 int8 池 |
+
+int8 的 scale 是 **per-channel** 的（§7 第 2 条：per-layer 标量会把 attention 输出误差推到 17%、
+整句退化成「。。。。」），所以 kernel 里必须先把 int8 反量化成 fp16 再 `tl.dot` ——
+这是它没法像 fp16 那样省指令的原因，也是"减半字节不等于减半时间"的来源。
+
+#### 二、kernel 层：1.22–1.38×
+
+`_p83_kv_q8_gqa.py`（192 行、hq14 / hkv2 / d64 / block 16；跑前先连发 2048³ fp16 matmul 把时钟踩上来）：
+
+| ctx | fp16 GQA | int8 GQA | 旧 int8 逐头 | int8/fp16 | int8/旧 int8 |
+|---|---|---|---|---|---|
+| 384 | 0.1545 ms | 0.1272 ms | 0.2163 ms | **1.215×** | 1.701× |
+| 1024 | 0.3248 ms | 0.2634 ms | 0.5912 ms | **1.233×** | 2.245× |
+| 4096 | 1.2209 ms | 0.8850 ms | 2.3568 ms | **1.380×** | 2.663× |
+| 8192 | 2.3706 ms | 1.7319 ms | 4.0676 ms | **1.369×** | 2.349× |
+
+有效带宽（192 行 × ctx × 2 头 × 64 维 × 2 张量）：fp16 244–340 GB/s、int8 148–233 GB/s。
+数值差：int8 GQA 相对 fp16 是 **1.4–2.0%**（量化往返 + 两侧计算），
+新 int8 kernel 相对旧 int8 kernel 只有 **0.06–0.09%** —— 差别全在布局，不在算法。
+
+#### 三、端到端：三档负载三个结论（`_p84_kv_pool_e2e.py` / `_p82_long_ctx.py`）
+
+| 负载 | fp16 | int8 | 比值 | 池 |
+|---|---|---|---|---|
+| 192 行 × ctx 384，out 64（同进程两臂） | 5143.3 tok/s、一步 21.08 ms、TTFT 1047.6 ms | 5228.3 tok/s、23.78 ms、836.1 ms | 0.974×（归一 5198.5 / 5335.3） | 1536 → **768 MiB** |
+| 48 行 × ctx 8192，out 32（同进程两臂） | 764.2 tok/s、一步 33.45 ms、TTFT 919.9 ms | 812.8 tok/s、26.11 ms、1041.7 ms | **1.076×**（归一 813.5 / 755.9） | 4704 → **2352 MiB** |
+| 单条 32k（跨进程） | TTFT 4583.8 ms、ITL 41.27 ms、7145 tok/s | 5400.3 ms、47.61 ms、6065 tok/s | 0.867× | 3.00 → **1.50 GiB** |
+
+三条读法：
+
+1. **短上下文（384）持平**（−2.6% 在噪声内）：注意力只占一步的约 15%，反量化的指令成本把字节收益抵掉了。
+2. **高并发长上下文（48 × 8k）tok/s +7.6%、一步 −28%**：这时候注意力是真带宽受限的
+   （§0.9 实测 fp16 GQA 已经贴住 296 GB/s 的拷贝上限），字节减半直接换成时间。
+3. **单条 32k 反而慢 13%**：decode 是每 16 token 一圈、32k 要转 2048 圈的**串行循环**，
+   延迟受限而不是字节受限，多出来的反量化指令买不到任何东西。这也印证 §0.12 的判断：
+   那一段 ITL 的解法是 split-K / flash-decoding，不是省字节。
+
+#### 四、容量：同一块显存装两倍（`_p82 --mode cap --kv-dtype int8`）
+
+| 配置 | 池 | 每块 | 32k 请求能同时跑 | 总 KV token |
+|---|---|---|---|---|
+| fp16、28672 块 | 5.25 GiB | 192 KiB | 14 条 | 458,768 |
+| **int8、57344 块** | **5.25 GiB** | **96 KiB** | **28 条** | **917,520** |
+
+实测：提交 30 条 32k 请求 → **28 条在跑、1 条排队**，驱动 7.96 / 7.96 GiB（`data/cap_int8_57k_cap.json`）。
+
+#### 五、代价与边界
+
+- **int8 的 prefill 比 fp16 慢约 15%**（TTFT 1041.7 vs 919.9 ms）：`_paged_prefill_q8` 每读一个元素反量化一次。
+  还能再压（按 16 个通道一组、把 scale 提到 dot 外），这一节没做。
+- **精度**：kernel 层相对 fp16 1.4–2.0%；`_p86` 对拍 int8 kernel vs int8 dense 是 3.81e-04 / 4.54e-04；
+  `_selftest_kernel.py` 的 23 项全过，含"真模型 token 与 HF 逐位一致"与"int8 池：图与 eager 逐位一致"。
+- **口径**：前两行是同一进程内两臂交替 + 每臂前后标定归一化（这台机的时钟会在 457–1560 MHz 之间跳，
+  §0.12）；第三行是跨进程，只能当量级。48 × 8k 那一行的 tok/s 都很低（764 / 813），
+  因为墙钟里 393k token 的 prefill 占了大头 —— 该看的是**一步的时间**（33.45 → 26.11 ms）。
+
+```bash
+$PY _p83_kv_q8_gqa.py --model "$M" --rows 192                     # kernel 层三臂 + 数值差
+$PY _p84_kv_pool_e2e.py --model "$M" --rows 48 --prompt-len 8192 --shared 0 \
+    --output-len 32 --num-blocks 25088 --max-model-len 16384 --graph-step-high 16
+$PY _p84_kv_pool_e2e.py --model "$M" --rows 192 --prompt-len 384 --shared 256  # 短上下文对照
+$PY _p82_long_ctx.py --model "$M" --mode cap --length 32760 --kv-dtype int8 \
+    --num-blocks 57344 --max-rows 32 --skip-graph --tag cap_int8_57k
+$PY _p86_prefill_q8_check.py --model "$M"                        # int8 prefill 正确性对拍
+```
+
 ## 1. 这份代码验到什么程度
 
 **下面每一行的"结果"都是我在这台机器上真跑出来的数字，命令在第 8 节可以逐条复现。**
@@ -1261,8 +1343,8 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `protocol.py` | 129 | SSE 帧与 OpenAI 响应体（纯函数，可单测） |
 | `kvquant.py` | 208 | KV 显存账、per-channel INT8 标定、粒度选择 |
 | `calib_text.py` | 46 | 标定样本（短/长两档 + 长度阈值，附四象限实测表） |
-| `paged_attn.py` | 598 | Triton kernel：decode / decode-int8 / prefill + 写入 + gather 兜底 |
-| `engine.py` | 557 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph + `patch()/unpatch()` |
+| `paged_attn.py` | 880 | Triton kernel：decode / decode-int8 / prefill + 写入 + gather 兜底 |
+| `engine.py` | 845 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph + `patch()/unpatch()` |
 | `server.py` | 374 | FastAPI：流式/非流式、`/metrics`、`/v1/stream`、`--engine fake`、预热 |
 | `client.py` | 214 | 异步压测客户端（open/closed loop，读 SSE 计时） |
 | `run_bench.py` | 321 | 到达率→吞吐→尾延迟扫描；`--engine fake` 可无卡跑 |
@@ -1286,7 +1368,7 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_p21_stage_cost.py` | 95 | decode 的三段成本：staging / `tolist` / 图，证明主机侧没剩什么 |
 | `_p22_limit.py` | 210 | 极限测试：五条优化全开，只改并发（每档新建 runtime），含图粒度坑 |
 | `_p22_sweep.sh` | 11 | 上者的批量调用（三个并发 × 两轮） |
-| `_p23_scale.py` | 328 | 并发扫描 + FLOP 总账 + 时钟标定归一化（§0.6 末尾那张表） |
+| `_p23_scale.py` | 331 | 并发扫描 + FLOP 总账 + 时钟标定归一化（§0.6 末尾那张表） |
 | `_p24_clocks.py` | 69 | 边烧 2048³ 边采 SM 时钟/功耗/温度，证明降频是最大噪声源 |
 | `_p25_shape.py` | 72 | 形状上限：cuBLAS 在 M=64…2048 下的 TFLOP/s，以及一步的理论时间 |
 | `_p26_step_breakdown.py` | 100 | 一步 decode 拆四段：staging / replay / 分页注意力（24%）/ 其余 |
@@ -1299,7 +1381,11 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_p79_prefill_int8.py` | 73 | prefill 路径的 int8 与 fp16 对比 |
 | `_p80_decode_ab.py` | 74 | 同一张图、同进程交替：一步的 fp16 vs int8 |
 | `_p81_int8_scan.py` | 158 | 端到端并发扫描（192/256/384/512），每档同进程两臂 + 时钟归一 |
-| `_p82_long_ctx.py` | 244 | 长上下文：单条 1k→32k 的 TTFT/ITL、池子能开多大、撞墙是排队还是报错 |
+| `_p82_long_ctx.py` | 255 | 长上下文：单条 1k→32k 的 TTFT/ITL、池子能开多大、撞墙是排队还是报错 |
+| `_p83_kv_q8_gqa.py` | 123 | int8 KV 的三臂对拍：fp16 GQA / int8 GQA / 旧 int8 逐头（§0.13 表） |
+| `_p84_kv_pool_e2e.py` | 95 | int8 池的端到端 A/B：同进程两臂、每臂前后标定归一（§0.13 三档负载） |
+| `_p85_prefill_i8.py` | 71 | int8 池的 prefill 成本：改 kernel 前 300 s 跑不完、改后按 chunk 计时 |
+| `_p86_prefill_q8_check.py` | 76 | int8 prefill kernel 的正确性对拍（vs int8 dense / vs fp16 池） |
 | `_w27_int8_serving.sh` | 63 | 并发下 fp16 vs int8 的三本账（池/吞吐/ITL/步数） |
 | `_w28_metric_check.py` | 34 | 进程内核对 `/metrics` 分位与逐请求 `ttft_ms` 是否同口径 |
 | `_w32_prefill_F.py` | 142 | 反解 prefill 的固定开销 F 与每 token 成本 c（同 1024 token 的 1 次 vs 16 次） |

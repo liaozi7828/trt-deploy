@@ -262,6 +262,81 @@ if HAVE_TRITON:
 
     # ======================================================== prefill 内核
     @triton.jit
+    def _paged_decode_q8_gqa(
+        Q, Kq, Vq, SKP, SVP, BT, SEQ, Out,
+        s_qb, s_qh,
+        s_k_blk, s_k_t, s_k_h,
+        s_v_blk, s_v_t, s_v_h,
+        s_bt_b, s_bt_t,
+        s_ob, s_oh,
+        HKV: tl.constexpr, G: tl.constexpr, GP: tl.constexpr,
+        D: tl.constexpr, BS: tl.constexpr, SM_SCALE: tl.constexpr,
+    ):
+        """GQA 共享版 **int8** decode：一个 program 算同一 KV 头的 G 个 query 头。
+
+        为什么要有这一版（`_p39_kv_bytes.py` 的实测）：
+          - 旧的 `_paged_decode_q8` grid 是 `rows × hq`，同一行里 7 个 query 头
+            各自把同一份 KV 再读一遍（7 倍冗余读），实测有效带宽只有
+            55–87 GB/s，比 fp16 还慢到 0.35–0.69×；
+          - fp16 的 GQA 版（`_paged_decode_gqa`）grid 是 `rows × hkv`，已经贴住
+            D2D 拷贝上限（ctx128 313.9 GB/s、ctx512 264.3 GB/s）。
+        所以 int8 想赢只能走 GQA 共享：每块 K/V 只读一次、在寄存器里分给 G 个
+        头，再把字节数减半。
+
+        反量化必须发生在 `tl.dot` **之前**：`k_scale/sv_scale` 是每头每通道一个，
+        `sum_d q_d * k_d * s_d` 里的 `s_d` 无法提到 dot 之外（对 K 而言它按通道
+        加权，不是整体缩放），所以这里先 `int8 → fp32 → ×scale → fp16`，再用
+        fp16 `tl.dot`。代价是每个元素两次转换，收益是 K/V 的全局读写减半。
+
+        `GP` 是 G 向上取到 2 的幂（`tl.arange` 的要求、且 `tl.dot` 的 M ≥ 16），
+        越界头用 mask 读 0，那些列算完直接丢掉（`store` 也带 mask）—— softmax
+        逐列独立，不会污染真实头。
+        """
+        pid = tl.program_id(0)
+        b = pid // HKV
+        kvh = pid % HKV
+        seq = tl.load(SEQ + b)
+        offs_g = tl.arange(0, GP)
+        offs_d = tl.arange(0, D)
+        gmask = offs_g < G
+        h = kvh * G + offs_g
+        q = tl.load(Q + b * s_qb + h[:, None] * s_qh + offs_d[None, :],
+                    mask=gmask[:, None], other=0.0)              # (GP, D)
+
+        # scale 形状 (HKV, D) 连续 → 第 kvh 个 KV 头从 kvh*D 开始
+        sk_vec = tl.load(SKP + kvh * D + offs_d)                 # (D,)
+        sv_vec = tl.load(SVP + kvh * D + offs_d)                 # (D,)
+
+        m_i = tl.full([GP], -1e30, tl.float32)
+        l_i = tl.zeros([GP], tl.float32)
+        acc = tl.zeros([GP, D], tl.float32)
+
+        nblk = tl.cdiv(seq, BS)
+        for i in range(0, nblk):
+            blk = tl.load(BT + b * s_bt_b + i * s_bt_t)
+            offs_t = tl.arange(0, BS)
+            kp = i * BS + offs_t
+            kq = tl.load(Kq + blk * s_k_blk + offs_t[:, None] * s_k_t
+                         + kvh * s_k_h + offs_d[None, :])        # (BS, D) int8
+            vq = tl.load(Vq + blk * s_v_blk + offs_t[:, None] * s_v_t
+                         + kvh * s_v_h + offs_d[None, :])
+            k = (kq.to(tl.float32) * sk_vec[None, :]).to(tl.float16)
+            v = (vq.to(tl.float32) * sv_vec[None, :]).to(tl.float16)
+            s = tl.dot(q, tl.trans(k)) * SM_SCALE                # (GP, BS)
+            s = tl.where(kp[None, :] < seq, s, -1e30)
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.exp(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, 1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
+            m_i = m_new
+
+        out = acc / l_i[:, None]
+        tl.store(Out + b * s_ob + h[:, None] * s_oh + offs_d[None, :],
+                 out.to(tl.float16), mask=gmask[:, None])
+
+    # ======================================================== prefill 内核
+    @triton.jit
     def _paged_prefill(
         Q, K, V, BT, POS, LEN, Out,
         s_qb, s_qh, s_qt, s_qd,
@@ -312,6 +387,81 @@ if HAVE_TRITON:
                         + kvh * s_k_h + offs_d[None, :] * s_k_d)
             v = tl.load(V + blk * s_v_blk + offs_t[:, None] * s_v_t
                         + kvh * s_v_h + offs_d[None, :] * s_v_d)
+            s = tl.dot(q, tl.trans(k)) * SM_SCALE          # (BM, BS)
+            s = tl.where(kp[None, :] <= limit[:, None], s, -1e30)
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.exp(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, 1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
+            m_i = m_new
+
+        out = acc / l_i[:, None]
+        tl.store(Out + b * s_ob + h * s_oh + offs_m[:, None] * s_ot
+                 + offs_d[None, :] * s_od,
+                 out.to(tl.float16), mask=mask_m[:, None])
+
+    @triton.jit
+    def _paged_prefill_q8(
+        Q, Kq, Vq, SKP, SVP, BT, POS, LEN, Out,
+        s_qb, s_qh, s_qt, s_qd,
+        s_k_blk, s_k_t, s_k_h, s_k_d,
+        s_v_blk, s_v_t, s_v_h, s_v_d,
+        s_bt_b, s_bt_t,
+        s_ob, s_oh, s_ot, s_od,
+        HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr,
+        BS: tl.constexpr, BM: tl.constexpr, T: tl.constexpr,
+        SM_SCALE: tl.constexpr,
+    ):
+        """int8 池的 prefill：与 `_paged_prefill` 同构，只在读池时反量化。
+
+        为什么需要它：int8 池原本的 prefill 走 `gather_sdpa`（纯 torch：按块表
+        拼 dense KV + 显式 causal mask + SDPA）。块数少时无所谓，但 32k 上下文
+        时每个 chunk 都要拼 `(1, 32768, 2, 64)` 再算一次带 mask 的 dense
+        attention —— 实测 32 个 chunk 跑不完 300 s 超时，而 fp16 用 Triton
+        kernel 只要 4.6 s。这条路径必须也有 kernel，int8 才能用在长上下文。
+
+        反量化在 `tl.dot` 之前（per-channel scale 无法提到 dot 之外，理由同
+        `_paged_decode_q8_gqa`），M = BM = 16、N/K = 16/64 满足 tl.dot 约束。
+        """
+        pid = tl.program_id(0)
+        n_mblocks = tl.cdiv(T, BM)
+        b = pid // (HQ * n_mblocks)
+        rest = pid % (HQ * n_mblocks)
+        h = rest // n_mblocks
+        pid_m = rest % n_mblocks
+        kvh = h * HKV // HQ
+
+        start = pid_m * BM
+        offs_m = start + tl.arange(0, BM)
+        offs_d = tl.arange(0, D)
+        mask_m = offs_m < T
+
+        q = tl.load(Q + b * s_qb + h * s_qh + offs_m[:, None] * s_qt
+                    + offs_d[None, :] * s_qd, mask=mask_m[:, None], other=0.0)
+
+        pos0 = tl.load(POS + b)
+        length = tl.load(LEN + b)
+        limit = tl.minimum(pos0 + offs_m, length - 1)
+
+        sk_vec = tl.load(SKP + kvh * D + offs_d)                 # (D,)
+        sv_vec = tl.load(SVP + kvh * D + offs_d)
+
+        m_i = tl.full([BM], -1e30, tl.float32)
+        l_i = tl.zeros([BM], tl.float32)
+        acc = tl.zeros([BM, D], tl.float32)
+
+        nblk = tl.cdiv(tl.minimum(pos0 + start + BM, length), BS)
+        for i in range(0, nblk):
+            blk = tl.load(BT + b * s_bt_b + i * s_bt_t)
+            offs_t = tl.arange(0, BS)
+            kp = i * BS + offs_t
+            kq = tl.load(Kq + blk * s_k_blk + offs_t[:, None] * s_k_t
+                         + kvh * s_k_h + offs_d[None, :] * s_k_d)
+            vq = tl.load(Vq + blk * s_v_blk + offs_t[:, None] * s_v_t
+                         + kvh * s_v_h + offs_d[None, :] * s_v_d)
+            k = (kq.to(tl.float32) * sk_vec[None, :]).to(tl.float16)
+            v = (vq.to(tl.float32) * sv_vec[None, :]).to(tl.float16)
             s = tl.dot(q, tl.trans(k)) * SM_SCALE          # (BM, BS)
             s = tl.where(kp[None, :] <= limit[:, None], s, -1e30)
             m_new = tl.maximum(m_i, tl.max(s, 1))
@@ -396,7 +546,8 @@ def paged_decode(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
         if k_scale is None or v_scale is None:
             raise ValueError("int8 池必须同时给 k_scale / v_scale")
         out = _decode_q8(q, pool_k, pool_v, k_scale, v_scale,
-                         block_table, seq, block_size, scale)
+                         block_table, seq, block_size, scale,
+                         _force_gqa=_force_gqa)
         return out.squeeze(2) if squeezed else out
     hkv = pool_k.shape[2]
     # GQA 共享版：grid 从 rows×hq 降到 rows×hkv，同一份 K/V 只读一次。
@@ -433,7 +584,8 @@ def paged_decode(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
 
 
 def _decode_q8(q, pool_k, pool_v, k_scale, v_scale, block_table, seq,
-               block_size: int, scale: float) -> torch.Tensor:
+               block_size: int, scale: float,
+               _force_gqa: bool | None = None) -> torch.Tensor:
     rows, hq, _, d = q.shape
     hkv = pool_k.shape[2]
     # K/V 的 scale 是**每头每通道一个** → 必须是指针（张量），不能是标量：
@@ -442,6 +594,22 @@ def _decode_q8(q, pool_k, pool_v, k_scale, v_scale, block_table, seq,
     kp = _scale_ptr(k_scale, "k_scale", hkv, d, q.device)
     vp = _scale_ptr(v_scale, "v_scale", hkv, d, q.device)
     out = torch.empty(rows, hq, 1, d, dtype=torch.float16, device=q.device)
+    # int8 也走 GQA 共享：旧 q8 kernel 每行把同一份 KV 读 hq/hkv = 7 遍，
+    # 实测有效带宽只有 55–87 GB/s（比 fp16 还慢）；共享版每块只读一次。
+    use_gqa = _gqa_ok(hq, hkv, d, block_size) if _force_gqa is None else _force_gqa
+    if use_gqa:
+        g = hq // hkv
+        _paged_decode_q8_gqa[(rows * hkv,)](
+            q, pool_k, pool_v, kp, vp, block_table, seq, out,
+            q.stride(0), q.stride(1),
+            pool_k.stride(0), pool_k.stride(1), pool_k.stride(2),
+            pool_v.stride(0), pool_v.stride(1), pool_v.stride(2),
+            block_table.stride(0), block_table.stride(1),
+            out.stride(0), out.stride(1),
+            HKV=hkv, G=g, GP=16, D=d, BS=block_size, SM_SCALE=scale,
+            num_warps=4,                  # pyright: ignore[reportCallIssue]
+        )
+        return out
     _paged_decode_q8[(rows * hq,)](
         q, pool_k, pool_v, kp, vp, block_table, seq, out,
         q.stride(0), q.stride(1),
@@ -471,18 +639,15 @@ def _scale_ptr(scale, name: str, hkv: int, d: int, device) -> torch.Tensor:
 def paged_prefill(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
                   block_table: torch.Tensor, pos: torch.Tensor,
                   length: torch.Tensor, block_size: int, scale: float,
-                  bm: int = 16) -> torch.Tensor:
+                  bm: int = 16, k_scale=None, v_scale=None) -> torch.Tensor:
     """一个 chunk 的 prefill attention（causal，行内长度各不相同）。
 
     q      : (rows, n_q_heads, T, head_dim)
     pos    : (rows,) int32 —— 这个 chunk 第一个 token 的绝对位置
     length : (rows,) int32 —— 该行**总共**有多少 token（含本 chunk）
+    k_scale/v_scale : int8 池必填，`(n_kv_heads, head_dim)`，每头每通道
     """
     require_triton()
-    if pool_k.dtype == torch.int8:
-        raise NotImplementedError(
-            "prefill 路径目前只支持 fp16 池；int8 请在写 KV 时量化、"
-            "prefill 用 fp16 池算（见 engine.prefill_chunk 的说明）")
     rows, hq, t, d = q.shape
     hkv = pool_k.shape[2]
     _check_row_tensor("pos", pos, rows)
@@ -490,6 +655,22 @@ def paged_prefill(q: torch.Tensor, pool_k: torch.Tensor, pool_v: torch.Tensor,
     out = torch.empty_like(q)
     n_mb = triton.cdiv(t, bm)
     grid = (rows * hq * n_mb,)
+    if pool_k.dtype == torch.int8:
+        if k_scale is None or v_scale is None:
+            raise ValueError("int8 池必须同时给 k_scale / v_scale")
+        kp = _scale_ptr(k_scale, "k_scale", hkv, d, q.device)
+        vp = _scale_ptr(v_scale, "v_scale", hkv, d, q.device)
+        _paged_prefill_q8[grid](
+            q, pool_k, pool_v, kp, vp, block_table, pos, length, out,
+            q.stride(0), q.stride(1), q.stride(2), q.stride(3),
+            pool_k.stride(0), pool_k.stride(1), pool_k.stride(2), pool_k.stride(3),
+            pool_v.stride(0), pool_v.stride(1), pool_v.stride(2), pool_v.stride(3),
+            block_table.stride(0), block_table.stride(1),
+            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+            HQ=hq, HKV=hkv, D=d, BS=block_size, BM=bm, T=t, SM_SCALE=scale,
+            num_warps=1,                  # pyright: ignore[reportCallIssue]
+        )
+        return out
     _paged_prefill[grid](
         q, pool_k, pool_v, block_table, pos, length, out,
         q.stride(0), q.stride(1), q.stride(2), q.stride(3),

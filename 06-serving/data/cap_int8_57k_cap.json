@@ -1,0 +1,26 @@
+{
+  "mem": {
+    "torch_allocated_gib": 6.21,
+    "torch_reserved_gib": 6.426,
+    "driver_free_gib": 0.0,
+    "driver_used_gib": 7.96,
+    "card_gib": 7.96,
+    "pool_gib": 5.25,
+    "blocks": 57345,
+    "kv_tokens": 917520
+  },
+  "rows": [
+    {
+      "length": 32760,
+      "submitted": 30,
+      "cap": 28,
+      "running": 28,
+      "waiting": 1,
+      "preemptions": 0,
+      "wall_s": 7.644,
+      "blocks_per_req": 2048,
+      "driver_used_gib": 7.96,
+      "free_gib": 0.0
+    }
+  ]
+}
