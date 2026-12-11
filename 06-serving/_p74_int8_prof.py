@@ -1,0 +1,59 @@
+"""把 int8 一步拆开：行量化 kernel / GEMM kernel / 两者合计，对 fp16 cuBLAS。"""
+
+from __future__ import annotations
+
+import torch
+
+from int8_linear import _launch, quant_rows, q_row
+
+SHAPES = [
+    ("qkv", 512, 2688, 896),
+    ("o", 512, 896, 896),
+    ("gate", 512, 4864, 896),
+    ("down", 512, 896, 4864),
+    ("head", 512, 151936, 896),
+]
+
+
+def bench(fn, iters: int = 30, warm: int = 5) -> float:
+    for _ in range(warm):
+        fn()
+    torch.cuda.synchronize()
+    s, e = torch.cuda.Event(True), torch.cuda.Event(True)
+    s.record()
+    for _ in range(iters):
+        fn()
+    e.record()
+    torch.cuda.synchronize()
+    return s.elapsed_time(e) / iters
+
+
+def main() -> None:
+    torch.manual_seed(0)
+    print(f"{'形状':<6} {'fp16':>8} {'行量化':>8} {'GEMM':>8} {'合计':>8} {'加速':>6} {'rel':>8}")
+    t16 = t8 = 0.0
+    for name, m, n, k in SHAPES:
+        x = torch.randn(m, k, device="cuda", dtype=torch.float16) * 2
+        w = torch.randn(n, k, device="cuda", dtype=torch.float16) * 0.02
+        ref = x.float() @ w.float().t()
+        w8, sw = q_row(w)
+        x8, sx = quant_rows(x)
+        got = _launch(x8, w8, sx, sw)
+        rel = float((got.float() - ref).norm() / ref.norm())
+
+        def full() -> torch.Tensor:
+            a8, sa = quant_rows(x)
+            return _launch(a8, w8, sa, sw)
+
+        t16_ = bench(lambda: x @ w.t())
+        tq = bench(lambda: quant_rows(x))
+        tk = bench(lambda: _launch(x8, w8, sx, sw))
+        tf = bench(full)
+        t16 += t16_
+        t8 += tf
+        print(f"{name:<6} {t16_:8.4f} {tq:8.4f} {tk:8.4f} {tf:8.4f} {t16_ / tf:6.2f} {rel:8.5f}")
+    print(f"合计 {t16:.3f} → {t8:.3f} ms，{t16 / t8:.2f}×")
+
+
+if __name__ == "__main__":
+    main()

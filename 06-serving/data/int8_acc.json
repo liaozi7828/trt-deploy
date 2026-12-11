@@ -1,0 +1,15 @@
+[
+  {
+    "mode": "acc",
+    "rows": 64,
+    "ctx": 320,
+    "int8_layers": 121,
+    "fp16_noise_rel": 0.0,
+    "int8_rel": 0.07953929156064987,
+    "top1": 84.375,
+    "top5": 87.5,
+    "keep": "o_proj,down_proj",
+    "head_fp16": false,
+    "alpha": 0.5
+  }
+]

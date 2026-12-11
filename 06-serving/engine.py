@@ -648,6 +648,89 @@ class PagedEngine:
             self.model, mode="default", dynamic=False, fullgraph=False)
         self._graphs.clear()
 
+    def enable_fp8(self, layers: bool = True, head: bool = True) -> int:
+        """把层内线性层 / LM head 换成 fp8（e4m3）权重 + fp8 激活。
+
+        返回替换掉的 `nn.Linear` 个数。顺序约束与 `enable_compile_decode` 一样：
+        **先 fp8、再 compile、最后 capture**。fp8 会动模块结构，编过的图与
+        inductor 的缓存都对不上，所以这里把两者都清掉，调用方必须重新走一遍。
+
+        收益来源（`_p53_fp8_gemm.py`，512 行实测）：GEMM 24.4 → 48.1 TFLOP/s
+        （1.97×），其中 LM head 5.76 → 2.83 ms 是单笔最大的一项。
+        """
+        from fp8_linear import Fp8Linear, quantize_linear
+
+        if self.device.type != "cuda":
+            raise RuntimeError(f"fp8 只在 cuda 上验证过，当前 {self.device}")
+        done = 0
+        if layers:
+            # 已经合并过 q/k/v 的 fp16 权重必须作废，否则走的还是老路径。
+            self._qkv_w = [None] * len(self.model.model.layers)
+            done += quantize_linear(self.model.model, recursive=True)
+        if head and isinstance(self.model.lm_head, torch.nn.Linear):
+            self.model.lm_head = Fp8Linear(self.model.lm_head)
+            done += 1
+        # 结构变了：编过的入口与已捕获的图都不能再用。
+        self.decode_model = self.model
+        self._graphs.clear()
+        return done
+
+    @torch.no_grad()
+    def calibrate_int8(self, prompt: list[int], alpha: float = 0.5) -> dict[str, torch.Tensor]:
+        """跑一条真实 prompt，收每层 Linear 输入的逐通道 absmax → SmoothQuant 平滑 scale。
+
+        必须在 `enable_int8` **之前**调用（量化之后 Linear 已经换成 int8 模块，
+        hook 收到的是量化过的入口，标定就失去意义了）。
+        """
+        from int8_linear import collect_input_max, smooth_scales
+
+        store: dict[str, torch.Tensor] = {}
+        handles = collect_input_max(self.model.model, store)
+        # 用池尾部的真块做标定：草稿块只有 16 格，长 prompt 会在里面互相覆盖，
+        # 注意力读出来的东西和真实请求差得远，统计量就偏了。标定发生在服务启动前，
+        # 池尾这几块此时一定是空闲的。
+        need = -(-(len(prompt) + 16) // self.block_size)
+        blocks = list(range(self.num_blocks - need, self.num_blocks))
+        try:
+            self.prefill(0, prompt, 0, blocks)
+        finally:
+            for h in handles:
+                h.remove()
+        return smooth_scales(self.model.model, store, alpha=alpha)
+
+    def enable_int8(self, layers: bool = True, head: bool = True,
+                    keep: tuple[str, ...] = ("o_proj", "down_proj"),
+                    smooth: dict[str, torch.Tensor] | None = None) -> int:
+        """把层内线性层 / LM head 换成 int8 W8A8（权重 int8 + 每 token 激活 int8）。
+
+        返回替换掉的 `nn.Linear` 个数。顺序约束与 fp8 一样：**先 int8、再
+        compile、最后 capture**；结构变了，编过的入口与已捕获的图都作废。
+
+        `keep` 是保留 fp16 的子模块名。默认留 `o_proj`/`down_proj`，两条都有实测
+        依据：`down_proj` 是精度最敏感的一项（只量化它 top-1 就掉到 85.9%，见
+        `_p70_int8_search.py`），`o_proj` 换成 int8 反而更慢（0.032 → 0.071 ms，
+        量化 kernel 的开销吃掉 GEMM 的收益，见 `_p74_int8_prof.py`）。
+
+        速度（`_p74_int8_prof.py`，512 行，两 kernel = 行量化 + GEMM 合计对 fp16）：
+        qkv 1.25×、gate 1.60×、head **2.79×**（5.495 → 1.971 ms）。
+        """
+        from int8_linear import Int8Linear, quantize_linear
+
+        if self.device.type != "cuda":
+            raise RuntimeError(f"int8 只在 cuda 上验证过，当前 {self.device}")
+        done = 0
+        if layers:
+            # 合并过的 fp16 q/k/v 权重作废，否则走的还是老路径。
+            self._qkv_w = [None] * len(self.model.model.layers)
+            done += quantize_linear(self.model.model, recursive=True,
+                                    skip=keep, smooth=smooth)
+        if head and isinstance(self.model.lm_head, torch.nn.Linear):
+            self.model.lm_head = Int8Linear(self.model.lm_head)
+            done += 1
+        self.decode_model = self.model
+        self._graphs.clear()
+        return done
+
     @property
     def graph_sizes(self) -> tuple[int, ...]:
         """已捕获的图都覆盖多少行（升序）。"""
