@@ -131,6 +131,7 @@ class Scheduler:
         max_waiting: int = 1024,
         max_prefill_tokens: int = 512,
         max_prefill_batch: int = 16,
+        prefill_chunk: int = 0,
         max_model_len: int = 4096,
         policy: str = "fcfs",
         prefix_cache: bool = True,
@@ -143,6 +144,8 @@ class Scheduler:
             raise ValueError(f"max_prefill_tokens 必须 > 0，收到 {max_prefill_tokens}")
         if max_prefill_batch <= 0:
             raise ValueError(f"max_prefill_batch 必须 > 0，收到 {max_prefill_batch}")
+        if prefill_chunk < 0:
+            raise ValueError(f"prefill_chunk 必须 >= 0（0 = 不做公平切片），收到 {prefill_chunk}")
         if policy not in ("fcfs", "short_first"):
             raise ValueError(f"policy 只支持 fcfs / short_first，收到 {policy}")
         if admit_mode not in ("continuous", "wave"):
@@ -154,6 +157,8 @@ class Scheduler:
         self.max_waiting = max_waiting
         self.max_prefill_tokens = max_prefill_tokens
         self.max_prefill_batch = max_prefill_batch
+        # `prefill_chunk` = 每条请求每步最多吃多少 token（见 step() 里的注释）
+        self.prefill_chunk = prefill_chunk
         self.max_model_len = max_model_len
         self.policy = policy
         self.prefix_cache = prefix_cache
@@ -268,6 +273,20 @@ class Scheduler:
             return self.waiting[0]
         return min(self.waiting, key=lambda r: (len(r.prompt), r.arrival))
 
+    def _fed_slice(self, req: Request, start: int, end: int) -> list[int]:
+        """等价于 `req.fed_tokens[start:end]`，但只复制这一段。
+
+        `fed_tokens` 是 `(prompt + out_tokens)[:context_len]`，直接切片会先把整段
+        拼出来；每步对每条在跑请求都拼一次，长上下文并发时是纯 Python 的固定开销。
+        """
+        p = req.prompt
+        n = len(p)
+        if end <= n:
+            return p[start:end]
+        if start >= n:
+            return req.out_tokens[start - n:end - n]
+        return p[start:] + req.out_tokens[:end - n]
+
     def _claim_blocks(self, req: Request) -> tuple[list[int] | None, int, str]:
         """给新请求准备块表：先试前缀缓存，再按 prompt 长度要块。"""
         prompt_blocks = self.alloc.blocks_for(len(req.prompt))
@@ -379,6 +398,15 @@ class Scheduler:
                     self._adopt_prefix(r, engine)
 
         # 1) prefill：给上下文还没填满的请求切片
+        #
+        # `prefill_chunk` 决定预算怎么分给每条请求：
+        #   0（默认）—— 老行为：排前面的请求把预算吃满。长 prompt 于是变成
+        #        "一步只喂一条、一次 1024 token"，合批（prefill_rows）无处可用。
+        #   >0      —— 每条最多吃 min(剩余, chunk)，预算在请求间轮转。同样的
+        #        1024 token 预算就变成"16 行 × 64 token"一次前向：行多摊薄权重，
+        #        每步的墙钟更短、decode 更频繁（ITL 更低）。这是 vLLM 里
+        #        `enable_chunked_prefill` 那一档。
+        # 两种切法总工作量相同，差别只在每步喂的"形状"。
         budget = min(self.max_prefill_tokens, sum(
             max(0, r.context_len - r.num_computed) for r in self.running))
         while budget > 0:
@@ -390,6 +418,8 @@ class Scheduler:
                 if remain <= 0:
                     continue
                 take = min(remain, budget)
+                if self.prefill_chunk > 0:
+                    take = min(take, self.prefill_chunk)
                 if not self._ensure_capacity(r, r.num_computed + take, now):
                     continue
                 start = r.num_computed
@@ -470,11 +500,26 @@ class Scheduler:
         # 3.5) 块一写满就登记进前缀缓存（vLLM 的做法）。
         # 只在请求结束时登记的话，"同时在跑的相同前缀请求"永远互相看不见 ——
         # 12 条共享 512 token 前缀同时提交，命中长度是 0。
+        # 只能登记**真的写进 KV 的**那部分：`fed_tokens` 是"应当喂进去的上下文"，
+        # 一条还没开始 prefill 的请求它就已经是整条 prompt 了（context_len 不依赖
+        # num_computed）。曾经直接拿它登记，等于把没写过的块挂进哈希表，下一条
+        # 请求立刻"命中"这些空块 → num_computed 直接跳到 prompt 尾部、只补 1 个
+        # token，整段 prefill 凭空消失（`_p93` 里 8512 个块全被登记、prefill 只剩
+        # 1120 token 就是这个 bug）。
         if self.prefix_cache:
             for r in self.running:
-                if r.blocks:
-                    r.prefix_hash, r.n_cached_blocks = self.alloc.commit_prefix_incremental(
-                        r.fed_tokens, r.blocks, r.prefix_hash, r.n_cached_blocks)
+                if not r.blocks:
+                    continue
+                n_written = min(r.num_computed, r.context_len)
+                lo = r.n_cached_blocks * self.bs
+                if n_written <= lo:
+                    continue
+                # 只切"这一步新写满的那几块"：整段 fed_tokens 每步复制一次的话，
+                # 2048 token × 64 条并发 = 每步 13 万次 int 拷贝（见 blocks.py 的
+                # commit_prefix_segment 注释）。
+                seg = self._fed_slice(r, lo, n_written)
+                r.prefix_hash, r.n_cached_blocks = self.alloc.commit_prefix_segment(
+                    seg, r.blocks, r.n_cached_blocks, r.prefix_hash)
 
         # 4) 清理
         for r in list(self.running):

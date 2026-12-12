@@ -277,6 +277,32 @@ class BlockAllocator:
             self.block_hash[b] = h
         return h, full
 
+    def commit_prefix_segment(self, tokens: list[int], blocks: list[int],
+                              first_block: int, hash_state: int = 0) -> tuple[int, int]:
+        """增量登记的窄接口：`tokens` 只装第 `first_block` 块之后的**新增** token。
+
+        与 `commit_prefix_incremental` 的区别只是入参：那个函数每步都要吃整段上下文，
+        调用方为了拿到整段列表就得把 `prompt + out_tokens` 复制一遍 —— 每步、每条
+        请求各一次，2048 token 的 64 条并发就是每步 13 万次 int 拷贝，纯 Python
+        侧能吃掉几十毫秒（`_p92` 里小预算那几档的每步下限就是这么来的）。
+
+        这里只从 `first_block * block_size` 开始切片，复制量正比于"这一步新写满了几块"，
+        与上下文长度无关。返回 `(新 hash 状态, 已登记块数)`，语义与增量版一致。
+        """
+        bs = self.block_size
+        full = min(first_block + len(tokens) // bs, len(blocks))
+        h = hash_state or _SEED
+        for i in range(max(0, first_block), full):
+            off = (i - first_block) * bs
+            h = _chain(h, tokens[off:off + bs])
+            b = blocks[i]
+            if h in self.cache:
+                continue
+            self.drop_prefix(b)          # 一块只能挂一个哈希
+            self.cache[h] = b
+            self.block_hash[b] = h
+        return h, full
+
     def drop_prefix(self, block: int) -> None:
         """把一个块从缓存索引里摘掉（块要被覆盖写、或已有别的哈希在用它时）。"""
         h = self.block_hash.pop(block, None)

@@ -46,6 +46,7 @@ class RuntimeConfig:
     max_waiting: int = 1024
     max_prefill_tokens: int = 1024
     max_prefill_batch: int = 16           # 一次 prefill 前向最多合几行
+    prefill_chunk: int = 0                # 每条每步最多喂多少 token（0=不平分预算）
     max_model_len: int = 4096
     policy: str = "fcfs"                  # fcfs | short_first
     # continuous = 槽一空就补位；wave = 等这一波全部跑完才准入（对照组，见 Scheduler）
@@ -74,6 +75,9 @@ class RuntimeConfig:
         if self.max_prefill_tokens <= 0:
             raise ValueError(
                 f"max_prefill_tokens 必须 > 0，收到 {self.max_prefill_tokens}")
+        if self.prefill_chunk < 0:
+            raise ValueError(
+                f"prefill_chunk 必须 >= 0（0 = 不做公平切片），收到 {self.prefill_chunk}")
         if self.max_model_len < self.block_size:
             raise ValueError(
                 f"max_model_len {self.max_model_len} 小于一个块 {self.block_size}")
@@ -189,6 +193,7 @@ class ServingRuntime:
             max_waiting=self.cfg.max_waiting,
             max_prefill_tokens=self.cfg.max_prefill_tokens,
             max_prefill_batch=self.cfg.max_prefill_batch,
+            prefill_chunk=self.cfg.prefill_chunk,
             max_model_len=self.cfg.max_model_len,
             policy=self.cfg.policy,
             prefix_cache=self.cfg.prefix_cache,

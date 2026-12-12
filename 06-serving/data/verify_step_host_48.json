@@ -1,0 +1,39 @@
+{
+  "max_running": 48,
+  "requests": 48,
+  "wall_s": 0.665,
+  "tok_s": 4618.1,
+  "tokens": 3072,
+  "steps": 67,
+  "busy_steps": 67,
+  "tokens_per_step": 45.85,
+  "gpu_util_pct": 67.2,
+  "step_ms_median": 6.45,
+  "step_ms_p90": 7.09,
+  "decode": {
+    "calls": 66,
+    "ms": 397.2,
+    "ms_per_call": 6.02,
+    "rows_per_call": 45.8,
+    "share_pct": 60.6
+  },
+  "prefill": {
+    "calls": 0,
+    "ms": 0.0,
+    "ms_per_call": 0.0,
+    "share_pct": 0.0
+  },
+  "prefill_rows": {
+    "calls": 4,
+    "ms": 231.8,
+    "ms_per_call": 57.95,
+    "rows_per_call": 12.0,
+    "share_pct": 35.3
+  },
+  "host_rest": {
+    "ms": 26.9,
+    "ms_per_step": 0.4,
+    "share_pct": 4.1
+  },
+  "sum_ms": 655.9
+}
