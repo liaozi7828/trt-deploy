@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import sys
+
 import torch
 
 from int8_linear import _launch, quant_rows, q_row
 
+M = int(sys.argv[1]) if len(sys.argv) > 1 else 512
 SHAPES = [
-    ("qkv", 512, 2688, 896),
-    ("o", 512, 896, 896),
-    ("gate", 512, 4864, 896),
-    ("down", 512, 896, 4864),
-    ("head", 512, 151936, 896),
+    ("qkv", M, 2688, 896),
+    ("o", M, 896, 896),
+    ("gate", M, 4864, 896),
+    ("down", M, 896, 4864),
+    ("head", M, 151936, 896),
 ]
 
 
