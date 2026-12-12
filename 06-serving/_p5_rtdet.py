@@ -27,9 +27,10 @@ def trace(eng, items, *, max_new: int, tag: str) -> tuple[list[list[int]], list[
     while any(not h.done for h in handles):
         rt.step_once()
         plan = rt.last_plan
-        shape.append((len(plan.prefills), len(plan.decodes)))
-        if not rt.last_plan:
+        if plan is None:
             time.sleep(0.0005)
+            continue
+        shape.append((len(plan.prefills), len(plan.decodes)))
     toks = [list(h.tokens) for h in handles]
     print(f"{tag}: 步数 {len(shape)}，形状序列（前 8 步）{shape[:8]}")
     print(f"{tag}: 每条首 4 token {[t[:4] for t in toks]}")

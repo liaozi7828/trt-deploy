@@ -49,7 +49,7 @@ def main() -> int:
                       block_size=bs, max_rows=args.rows)
     eng.capture((args.rows,))
     size = eng._graph_for(args.rows)
-    assert size == args.rows, (size, args.rows)
+    assert size is not None and size == args.rows, (size, args.rows)
 
     blocks = [[i * per_row + j for j in range(per_row)] for i in range(args.rows)]
     positions = [(args.ctx - 1)] * args.rows

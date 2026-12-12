@@ -28,6 +28,13 @@ GROUPS = {
 
 
 class SimLinear(torch.nn.Module):
+    # register_buffer 的属性不声明的话，pyright 会推成 `Tensor | Module`，forward 报假错。
+    w0: torch.Tensor
+    w: torch.Tensor
+    wq: torch.Tensor
+    inv_s: torch.Tensor | None
+    bias: torch.Tensor | None
+
     def __init__(self, base: torch.nn.Linear):
         super().__init__()
         self.register_buffer("w0", base.weight.detach().float().clone())

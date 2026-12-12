@@ -51,6 +51,7 @@ def main() -> int:
           f"({args.length / total * 1000:.0f} tok/s) 末 token={tok}", flush=True)
 
     t0 = time.perf_counter()
+    assert tok is not None, "prefill 至少跑一个 chunk 才有 token"
     out = eng.decode([0], [tok], [args.length], [blocks])
     print(f"[decode] 一步 {1000 * (time.perf_counter() - t0):.1f} ms token={out}", flush=True)
 

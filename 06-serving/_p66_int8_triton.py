@@ -75,7 +75,7 @@ def fused_int8_mm(x8: torch.Tensor, w8: torch.Tensor, sx: torch.Tensor, sw: torc
         w8.t().stride(0), w8.t().stride(1),
         c.stride(0), c.stride(1),
         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
-        num_warps=4, num_stages=3,
+        num_warps=4, num_stages=3,  # pyright: ignore[reportCallIssue]  # triton 启动参数
     )
     return c
 

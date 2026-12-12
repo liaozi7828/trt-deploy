@@ -108,7 +108,7 @@ def main() -> int:
     args.n_body = nl * (4 * h * h + 3 * h * ff)
     args.n_head = mcfg.vocab_size * h
 
-    sizes = parse_sizes_wide(args.max_rows, args.graph_step_high)
+    sizes = tuple(parse_sizes_wide(args.max_rows, args.graph_step_high))
     cal_best = calibrate()
     print(f"num_blocks {args.num_blocks}，图 {len(sizes)} 张，参照算力 {cal_best:.1f} TFLOP/s")
     print(f"{'行数':>4} {'臂':>4} {'tok/s':>9} {'一步 ms':>8} {'步内 TFLOP/s':>12} "

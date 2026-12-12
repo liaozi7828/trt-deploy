@@ -39,7 +39,7 @@ def patch_mode(mode: str) -> None:
         # 所以改模块属性对这一层生效（每次调用都会重新查一次模块）。
         qw.apply_rotary_pos_emb = lambda q, k, cos, sin, *a, **kw: (q, k)  # noqa: ARG005
     elif mode == "no_norm":
-        qw.Qwen2RMSNorm.forward = lambda self, x: x  # noqa: ARG005
+        qw.Qwen2RMSNorm.forward = lambda self, x: x  # noqa: ARG005  # pyright: ignore[reportAttributeAccessIssue]
     elif mode == "no_silu":
         orig = qw.Qwen2MLP.__init__
 

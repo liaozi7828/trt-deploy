@@ -36,6 +36,12 @@ def q_row(t: torch.Tensor) -> torch.Tensor:
 class SimLinear(torch.nn.Module):
     """w_mode / x_mode: 'none' | 'row' | 'block'。"""
 
+    # register_buffer 的属性不声明的话，pyright 会推成 `Tensor | Module`，forward 报假错。
+    w0: torch.Tensor
+    w: torch.Tensor
+    inv_s: torch.Tensor | None
+    bias: torch.Tensor | None
+
     def __init__(self, base: torch.nn.Linear, block: int = 128):
         super().__init__()
         self.register_buffer("w0", base.weight.detach().float().clone())
@@ -149,7 +155,8 @@ def main() -> int:
                 s = s.clamp(1e-3, 1e3)
                 sm[name] = s / s.mean()
 
-        def set_plan(alpha: bool, w_mode: str, x_mode: str, fp16: set[str] = frozenset()) -> None:
+        def set_plan(alpha: bool, w_mode: str, x_mode: str,
+                     fp16: set[str] | frozenset[str] = frozenset()) -> None:
             for name, sim in sims.items():
                 key = name.split(".")[-1]
                 sim.set_smooth(sm.get(name) if alpha else None)

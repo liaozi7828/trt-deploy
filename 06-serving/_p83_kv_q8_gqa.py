@@ -28,7 +28,7 @@ ROWS = 192
 HQ, HKV, D, BS = 14, 2, 64, 16
 
 
-def make_case(ctx: int):
+def make_case(ctx: int) -> dict:
     """造一份池 + 块表 + seq。行 r 用块 [r*mb, (r+1)*mb)。"""
     mb = (ctx + BS - 1) // BS
     nb = ROWS * mb + 8

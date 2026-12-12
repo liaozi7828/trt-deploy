@@ -57,6 +57,7 @@ def main() -> int:
         t_r = bench(lambda: torch.bmm(x.float().unsqueeze(1),
                                       w[idx].float().transpose(1, 2)))
         print(f"  k={k:>3} 真 top-1 命中 {hit:5.1f}%  gather+bmm {t_r:.4f} ms")
+    return 0
 
 
 if __name__ == "__main__":

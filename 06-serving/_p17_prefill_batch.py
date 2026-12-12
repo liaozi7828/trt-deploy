@@ -79,8 +79,7 @@ def main() -> None:
     # 前缀只算一次，写在共享块里 —— 与"前缀缓存命中"完全同一条路径。
     eng.prefill(-1, prefix, 0, prefix_blocks)
 
-    report: dict[str, object] = {"prefix_len": PREFIX_LEN, "chunk_len": CHUNK_LEN,
-                                 "rows": {}}
+    report: dict = {"prefix_len": PREFIX_LEN, "chunk_len": CHUNK_LEN, "rows": {}}
     for rows in rows_list:
         own = alloc_rows(alloc, rows, CHUNK_LEN // 16)
         blocks = [prefix_blocks + b for b in own]

@@ -265,6 +265,7 @@ class PagedEngine:
                     off = (p % eng.block_size).long()
                     kk, vv = k[:rows, :, 0, :], v[:rows, :, 0, :]
                     if pk.dtype == torch.int8:
+                        assert ks is not None and vs is not None, "int8 池必须有 scale"
                         kk = torch.clamp((kk.float() / ks).round(), -127, 127).to(torch.int8)
                         vv = torch.clamp((vv.float() / vs).round(), -127, 127).to(torch.int8)
                     pk[blk, off] = kk
@@ -290,6 +291,7 @@ class PagedEngine:
                     off = posn % eng.block_size
                     kk, vv = k.transpose(1, 2), v.transpose(1, 2)       # (rows,n,hkv,d)
                     if pk.dtype == torch.int8:
+                        assert ks is not None and vs is not None, "int8 池必须有 scale"
                         kk = torch.clamp((kk.float() / ks).round(), -127, 127).to(torch.int8)
                         vv = torch.clamp((vv.float() / vs).round(), -127, 127).to(torch.int8)
                     pk[blk, off] = kk

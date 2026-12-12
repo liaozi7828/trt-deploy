@@ -1104,6 +1104,25 @@ $PY _p96_decode8k_ab.py --model "$M" --pair fp16,int8kv --rows 4 --ctx 8192     
 $PY _p74_int8_prof.py 24                               # 单 GEMM：int8 在 M=24 反而更慢
 ```
 
+### 0.16 IDE 里的红波浪线：94 个 pyright 报错一次消掉（`_w128`–`_w130`）
+
+VSCode（Pylance）打开 `p6/` 时满屏红：`pyright 1.1.390` 在 `pyrightconfig.json` 的配置下报
+**94 errors / 20 warnings**。四类根因，没有一个是运行时 bug，全是类型推断：
+
+| 根因 | 条数 | 修法 |
+|---|---|---|
+| `register_buffer("w", t)` 建出来的属性能被推成 `Tensor \| Module`（`nn.Module.__getattr__` 的返回类型），下游 `self.w` 全被污染 | 60+ | 在类体里显式声明 `w: torch.Tensor`（`int8_linear.py`/`fp8_linear.py`/`_p69`/`_p70`/`_p71`） |
+| `_graph_for()` 返回 `int \| None`，`eng._graphs[size]` 被判成"拿 None 索引" | 5 | 调用点 `assert size is not None`（`_p21`/`_p26`/`_p45`） |
+| Triton 的 `BLOCK_K=` / `num_warps=` / `num_stages=` 不在 pyright 能看到的签名里 | 9 | 调用点 `# pyright: ignore[...]`（`int8_linear`/`_p28`/`_p66`/`_p90`） |
+| 测时钟的预热 `a @ b` 是"值被丢弃的表达式" | 20 | `pyrightconfig.json` 关掉 `reportUnusedExpression`（20/20 都是预热循环） |
+
+顺带修掉两个真 bug：`_p63` 里 `F(x, w)` 应为 `F.linear(x, w)`（`torch.nn.functional`
+被当函数调用，跑到了就崩）；`_p5` 在 `plan is None` 时先 `len(plan.prefills)` 再判空。
+
+验收：`bash _w130_py.sh` → **0 errors, 0 warnings**；同时
+`_selftest.py` / `_selftest_runtime.py` / `_w23_check.py`（17 项静态接线）/
+`_selftest_kernel.py`（GPU 10 节）全部通过。
+
 ## 1. 这份代码验到什么程度
 
 **下面每一行的"结果"都是我在这台机器上真跑出来的数字，命令在第 8 节可以逐条复现。**
@@ -1681,6 +1700,11 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_w40_vllm_bench.py` | 228 | 同一份负载分别打我们与 vLLM（closed/open，双协议） |
 | `vllm-baseline.md` | 127 | 与 vLLM 的同卡对比、五个部署障碍、差距拆解 |
 | `_w44_serve_multi.sh` | 39 | 服务端多尺寸图的三档负载（c=1 / c=8 / qps=8） |
+| `_w128_group.py` | 24 | 把 pyright `--outputjson` 按 (文件, 规则) 汇总，挑先修哪一类 |
+| `_w128_list.py` | 24 | 逐条列出 pyright 报错（文件:行:列 + 规则），可传文件名前缀过滤 |
+| `_w128_warn.py` | 20 | 列出 warning 的文件与行号（本仓库多为预热 `a @ b`） |
+| `_w129_show.sh` | 12 | 按 `文件:行` 打印报错行前后 4 行，省得来回开文件 |
+| `_w130_py.sh` | 12 | 一条命令跑 pyright 并打印汇总 + warning（验收用） |
 | `_w45_finalize.sh` | 25 | 提交前四连：纯 Python / GPU 10 节 / 17 项接线 / pyright |
 | `_w46_check10.sh` | 46 | 容器内第 10 节（多尺寸图）是否真的通过 |
 | `_w50_pool_dtype.sh` | 48 | 池 dtype：int8 构造即 int8、标定期间临时 fp16、fp16 构造即 fp16 |

@@ -77,6 +77,7 @@ def run_arm(eng, scenario: str, chunk: int, args, budget: int | None = None) -> 
 
     if budget is None:
         budget = args.prefill_tokens
+    assert isinstance(budget, int), budget          # argparse 的默认值已经校验过
 
     items, n_short = make_items(scenario, args)
     n = len(items)

@@ -92,7 +92,7 @@ def quant_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     M, K = x.shape
     q = torch.empty((M, K), device=x.device, dtype=torch.int8)
     s = torch.empty((M,), device=x.device, dtype=torch.float32)
-    _quant_rows[(M,)](x, q, s, M, K, x.stride(0), BLOCK_K=1024)
+    _quant_rows[(M,)](x, q, s, M, K, x.stride(0), BLOCK_K=1024)  # pyright: ignore[reportArgumentType]
     return q, s
 
 
@@ -110,7 +110,7 @@ def _launch(x8: torch.Tensor, w8: torch.Tensor, sx: torch.Tensor, sw: torch.Tens
         w8.t().stride(0), w8.t().stride(1),
         c.stride(0), c.stride(1),
         BLOCK_M=bm, BLOCK_N=block_n, BLOCK_K=64, GROUP_M=8,
-        num_warps=4, num_stages=3,
+        num_warps=4, num_stages=3,  # pyright: ignore[reportCallIssue]  # triton 启动参数 pyright 不认
     )
     return c
 
@@ -131,6 +131,13 @@ def q_row(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 class Int8Linear(nn.Module):
     """替换 nn.Linear：权重 int8 + 每输出通道一个 fp32 scale；可选 SmoothQuant 平滑。"""
+
+    # 显式声明 register_buffer 的类型，否则 pyright 会把它们推成 `Tensor | Module`
+    # （nn.Module.__getattr__ 的返回类型），forward 里的 `flat * self.inv_s` 报假错。
+    w8: torch.Tensor
+    sw: torch.Tensor
+    inv_s: torch.Tensor | None
+    bias: torch.Tensor | None
 
     def __init__(self, base: nn.Linear, smooth: torch.Tensor | None = None):
         super().__init__()

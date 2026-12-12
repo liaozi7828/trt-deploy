@@ -4,5 +4,9 @@
   "exclude": ["__pycache__"],
   "extraPaths": ["."],
   "pythonVersion": "3.12",
-  "typeCheckingMode": "basic"
+  "typeCheckingMode": "basic",
+  "// reportUnusedExpression": "测时钟的预热循环里有一堆 `a @ b` 这样的语句（`_p23`/`_p24`/`_p25`/`_p40`/`_p42`/`_p47`/`_p53`/`_p87`/`_p91`/`_p83`/`_p15`/`_p39`），它们的目的就是让 GPU 出力升频，表达式值本来就该丢掉。这条规则在本仓库没有可发现的真问题，关掉以免 IDE 里 20 条干扰。",
+  "reportUnusedExpression": "none",
+  "// reportInvalidTypeForm": "triton kernel 里 `tl.constexpr` 参数和 `num_warps=`/`num_stages=` 是 triton 自己的类型系统，pyright 认不了（已在各调用点用 `# pyright: ignore[...]` 局部关掉，这里只是兜底）。",
+  "reportInvalidTypeForm": "none"
 }

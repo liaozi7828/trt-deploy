@@ -19,6 +19,13 @@ from engine import PagedEngine  # noqa: E402
 class SimLinear(torch.nn.Module):
     """`mode` 可改：w8 / a8 / both / fp16，四档都用同一个模块，方便同进程对比。"""
 
+    # register_buffer 的属性不声明的话，pyright 会推成 `Tensor | Module`，forward 报假错。
+    w: torch.Tensor
+    wq: torch.Tensor
+    sw: torch.Tensor
+    inv_s: torch.Tensor | None
+    bias: torch.Tensor | None
+
     def __init__(self, base: torch.nn.Linear, smooth: torch.Tensor | None = None):
         super().__init__()
         w = base.weight.detach().float()

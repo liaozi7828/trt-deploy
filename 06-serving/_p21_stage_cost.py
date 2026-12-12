@@ -43,6 +43,7 @@ def main() -> int:
                       max_rows=args.rows)
     eng.capture((1, 2, 4, 8, 16, 32, args.rows))
     size = eng._graph_for(args.rows)
+    assert size is not None, f"{args.rows} 行没有路由到任何图"
     print(f"行数 {args.rows}，路由到的图 {size}")
 
     # 造一批真实的 staging 输入：48 行，每行 22 个块（337 个 token 需要 22 块）
