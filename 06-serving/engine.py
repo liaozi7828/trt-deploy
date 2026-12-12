@@ -211,10 +211,14 @@ class PagedEngine:
                   and a.q_proj.weight.dtype == a.k_proj.weight.dtype
                   == a.v_proj.weight.dtype)
             if self._fuse_qkv and ok:
+                # `ok = (… is not None and …)` 这种写法不会把"bias 非空"的收窄带到
+                #   后面（pyright 只看 if 条件本身的类型收窄），所以这里再判一次：
+                #   运行时恒真（ok 已经查过），纯粹给类型检查看。
+                qb, kb, vb = a.q_proj.bias, a.k_proj.bias, a.v_proj.bias
+                assert qb is not None and kb is not None and vb is not None
                 w = torch.cat([a.q_proj.weight.detach(), a.k_proj.weight.detach(),
                                a.v_proj.weight.detach()], dim=0)
-                bb = torch.cat([a.q_proj.bias.detach(), a.k_proj.bias.detach(),
-                                a.v_proj.bias.detach()], dim=0)
+                bb = torch.cat([qb.detach(), kb.detach(), vb.detach()], dim=0)
                 parts = [a.q_proj.out_features, a.k_proj.out_features,
                          a.v_proj.out_features]
                 self._qkv_w.append((w, bb, parts))

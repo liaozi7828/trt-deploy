@@ -22,4 +22,6 @@ echo "===== 3. 静态接线 17 项 ====="
 "$PY" _w23_check.py 2>&1 | tail -2
 
 echo "===== 4. pyright ====="
-npx --yes pyright@1.1.390 --pythonpath "$PY" 2>&1 | tail -3
+# 版本跟着 VSCode 的 Pylance 走（1.1.414 会报 1.1.390 看不见的
+#   reportOptionalMemberAccess / reportPrivateImportUsage）
+npx --yes pyright@1.1.414 --pythonpath "$PY" 2>&1 | tail -3

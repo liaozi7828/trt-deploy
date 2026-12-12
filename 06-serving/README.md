@@ -1104,24 +1104,37 @@ $PY _p96_decode8k_ab.py --model "$M" --pair fp16,int8kv --rows 4 --ctx 8192     
 $PY _p74_int8_prof.py 24                               # 单 GEMM：int8 在 M=24 反而更慢
 ```
 
-### 0.16 IDE 里的红波浪线：94 个 pyright 报错一次消掉（`_w128`–`_w130`）
+### 0.16 IDE 里的红波浪线：pyright 从 94 错清零，再对齐 Pylance 版本清零（`_w128`–`_w132`）
 
-VSCode（Pylance）打开 `p6/` 时满屏红：`pyright 1.1.390` 在 `pyrightconfig.json` 的配置下报
-**94 errors / 20 warnings**。四类根因，没有一个是运行时 bug，全是类型推断：
+VSCode（Pylance）打开 `p6/` 时满屏红。第一轮用 `pyright@1.1.390` 复现：**94 errors / 20
+warnings**，四类根因，没有一个是运行时 bug，全是类型推断：
 
 | 根因 | 条数 | 修法 |
 |---|---|---|
-| `register_buffer("w", t)` 建出来的属性能被推成 `Tensor \| Module`（`nn.Module.__getattr__` 的返回类型），下游 `self.w` 全被污染 | 60+ | 在类体里显式声明 `w: torch.Tensor`（`int8_linear.py`/`fp8_linear.py`/`_p69`/`_p70`/`_p71`） |
+| `register_buffer("w", t)` 建出来的属性能被推成 `Tensor \| Module`（`nn.Module.__getattr__` 的返回类型），下游 `self.w` 全被污染 | 60+ | 类体里显式声明 `w: torch.Tensor`（`int8_linear.py`/`fp8_linear.py`/`_p69`/`_p70`/`_p71`） |
 | `_graph_for()` 返回 `int \| None`，`eng._graphs[size]` 被判成"拿 None 索引" | 5 | 调用点 `assert size is not None`（`_p21`/`_p26`/`_p45`） |
 | Triton 的 `BLOCK_K=` / `num_warps=` / `num_stages=` 不在 pyright 能看到的签名里 | 9 | 调用点 `# pyright: ignore[...]`（`int8_linear`/`_p28`/`_p66`/`_p90`） |
 | 测时钟的预热 `a @ b` 是"值被丢弃的表达式" | 20 | `pyrightconfig.json` 关掉 `reportUnusedExpression`（20/20 都是预热循环） |
 
+修完 `1.1.390` 报 0 错，但 **VSCode 里还剩 3 条红线** —— 因为 Pylance 自带的 pyright
+比 pin 住的版本新。换成 `pyright@1.1.414` 复现，多出 **13 条**：
+
+| 根因 | 条数 | 修法 |
+|---|---|---|
+| `ok = (a.q_proj.bias is not None and …)` 之后再用 `a.q_proj.bias.detach()`：`ok` 是个普通 bool，pyright 不会把收窄带到 `if` 里 | 3（`engine.py:216-217`） | 先把三个 bias 取成局部变量并 `assert … is not None`（运行时恒真，给类型检查看） |
+| `torch._scaled_mm` / `torch._int_mm` 是私有 API（`reportPrivateImportUsage`） | 10 | `pyrightconfig.json` 关掉这一条 —— fp8/int8 在这台卡上只有这两条通路 |
+
+顺带两处配置整理：`pyrightconfig.json` 里原来用 `"// xxx": "说明"` 写注释，1.1.414 会
+警告 `Config contains unrecognized setting`，改成纯 JSON、理由搬到这里；`_w130_py.sh`
+与 `_w45_finalize.sh` 的 pin 从 `1.1.390` 升到 **`1.1.414`**（跟 Pylance 同档，否则
+"命令行全绿、VSCode 满屏红"会再来一次）。
+
 顺带修掉两个真 bug：`_p63` 里 `F(x, w)` 应为 `F.linear(x, w)`（`torch.nn.functional`
 被当函数调用，跑到了就崩）；`_p5` 在 `plan is None` 时先 `len(plan.prefills)` 再判空。
 
-验收：`bash _w130_py.sh` → **0 errors, 0 warnings**；同时
-`_selftest.py` / `_selftest_runtime.py` / `_w23_check.py`（17 项静态接线）/
-`_selftest_kernel.py`（GPU 10 节）全部通过。
+验收：`bash _w130_py.sh` → **0 errors, 0 warnings**（1.1.414 与 1.1.390 都是 0/0）；
+同时 `_selftest.py` / `_selftest_runtime.py` / `_w23_check.py`（17 项静态接线）/
+`_selftest_kernel.py`（GPU 10 节，默认与 `QKV_FUSED=1` 两种）全部通过。
 
 ## 1. 这份代码验到什么程度
 
