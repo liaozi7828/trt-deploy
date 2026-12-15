@@ -19,12 +19,13 @@ from engine import PagedEngine
 ROWS_SIZES = (16, 64, 128, 192, 256)
 
 
-def build(model: str, rows: int, ctx: int, use_int8: bool, alpha: float):
+def build(model: str, rows: int, ctx: int, use_int8: bool, alpha: float,
+          keep: tuple[str, ...] = ("o_proj", "down_proj"), head_fp16: bool = True):
     per_row = -(-(ctx + 8) // 16)
     eng = PagedEngine(model, num_blocks=per_row * rows + 128, block_size=16, max_rows=rows)
     if use_int8:
         sm = eng.calibrate_int8(list(range(1000, 1000 + ctx)), alpha=alpha)
-        eng.enable_int8(layers=True, head=False, keep=("o_proj", "down_proj"), smooth=sm)
+        eng.enable_int8(layers=True, head=not head_fp16, keep=keep, smooth=sm)
     eng.enable_compile_decode()
     eng.capture(ROWS_SIZES)
     return eng
@@ -51,16 +52,22 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=384)
     ap.add_argument("--alpha", type=float, default=0.5)
     ap.add_argument("--rows", default="128,192,256")
+    ap.add_argument("--keep", default="o_proj,down_proj")
+    ap.add_argument("--head-int8", action="store_true",
+                    help="连 head 也量化（默认 head 留 fp16，与 §0.11 采纳配置一致）")
     args = ap.parse_args()
 
     sizes = tuple(int(s) for s in args.rows.split(","))
     max_rows = max(sizes)
+    keep = tuple(s for s in args.keep.split(",") if s)
     torch.use_deterministic_algorithms(False)
     torch._dynamo.config.recompile_limit = 64
     torch._dynamo.config.cache_size_limit = 64
 
+    head_fp16 = not args.head_int8
     eng16 = build(args.model, max_rows, args.ctx, False, args.alpha)
-    eng8 = build(args.model, max_rows, args.ctx, True, args.alpha)
+    eng8 = build(args.model, max_rows, args.ctx, True, args.alpha, keep, head_fp16)
+    print(f"int8 keep={','.join(keep)} head={'fp16' if head_fp16 else 'int8'}")
     print(f"{'行数':>5} {'fp16 ms':>9} {'int8 ms':>9} {'int8/fp16':>10}")
     for n in sizes:
         a = bench_step(eng16, n, args.ctx)
