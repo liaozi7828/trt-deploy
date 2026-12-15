@@ -1,4 +1,6 @@
-"""把 int8 一步拆开：行量化 kernel / GEMM kernel / 两者合计，对 fp16 cuBLAS。"""
+"""把 int8 一步拆开：行量化 kernel / GEMM kernel / 两者合计，对 fp16 cuBLAS。
+注意：下面的 qkv 用的是 2688=3×896 的"均匀"形状，但本模型是 GQA（q=896、k=128、v=128）；真实形状的测量见 _p98_int8_real_shapes.py。
+"""
 
 from __future__ import annotations
 
