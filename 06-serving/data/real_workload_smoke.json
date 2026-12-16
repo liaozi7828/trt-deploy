@@ -1,0 +1,92 @@
+{
+ "config": {
+  "model": "/home/hjj/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775/",
+  "requests": 8,
+  "qps": "0",
+  "rounds": 1,
+  "seed": 1234,
+  "max_rows": 8,
+  "max_model_len": 1024,
+  "prefill_tokens": 1024,
+  "prefill_batch": 16,
+  "block_size": 16,
+  "num_blocks": 0,
+  "graph_step_high": 32,
+  "alpha": 0.5,
+  "keep": "o_proj,down_proj,k_proj,v_proj",
+  "arms": "base",
+  "acc": false,
+  "acc_prompts": 12,
+  "tag": "smoke",
+  "out": ""
+ },
+ "corpus_docs": [
+  "README.md",
+  "_sec014.md",
+  "vllm-baseline.md",
+  "_sec017.md",
+  "_sec011.md",
+  "_sec015.md",
+  "_sec_kv_int8.md",
+  "_sec012.md",
+  "_sec011b.md"
+ ],
+ "items": {
+  "n": 8,
+  "classes": {
+   "qa": 4,
+   "doc_med": 3,
+   "doc_long": 1
+  },
+  "prompt_len_p50": 225.5,
+  "prompt_len_max": 617,
+  "out_len_max": 128,
+  "system_tokens": 151
+ },
+ "runs": [
+  {
+   "arm": "base",
+   "qps": 0,
+   "round": 0,
+   "n": 8,
+   "wall_s": 3.637232603000001,
+   "tokens": 326,
+   "tok_s": 89.62858183199891,
+   "req_s": 2.1994744007852494,
+   "out_len_p50": 33.0,
+   "ttft_ms": {
+    "p50": 1341.6528629999966,
+    "p95": 1467.252402399996,
+    "p99": 1521.3519964799964
+   },
+   "itl_ms": {
+    "p50": 21.196105499999618,
+    "p95": 21.493992449996213,
+    "p99": 21.558407289996993
+   },
+   "e2e_ms": {
+    "p50": 2219.4729439999996,
+    "p95": 3348.949241599999,
+    "p99": 3540.946799519998
+   },
+   "queue_ms_p50": 0.014102499996226925,
+   "step_ms": {
+    "median": 21.234915999997384,
+    "p95": 28.40563000000031
+   },
+   "steps": 99,
+   "gpu_util_pct": 40.806451612903224,
+   "prefill_rows": 10,
+   "prefill_tokens": 2140,
+   "decode_rows": 323,
+   "prefix_hit_tokens": 0,
+   "kv_peak_blocks": 143,
+   "preempted": 0,
+   "running_peak": 8,
+   "finish_eos": 5,
+   "finish_max_new": 0,
+   "cal_before": 32.16816924929783,
+   "cal_after": 34.26764407455765
+  }
+ ]
+}

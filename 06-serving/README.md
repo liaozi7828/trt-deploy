@@ -1337,6 +1337,161 @@ $PY _p114_int8_e2e_pair.py --model "$M" --rounds 2 --head-fp16 --keep o_proj,dow
 bash _w132_smoke.sh                                    # 起服务冒烟（int8 权重 + compile + 图）
 ```
 
+### 0.18 真实负载上重放一遍：开环到达 + 变长输入输出 + 共享 system prompt（`_p121`–`_p124`）
+
+§0.6/§0.8/§0.10/§0.17 的吞吐都是「N 条等长 prompt 一口气全提交、每步只递一个 token」。
+真实服务不是这样：请求按某个 QPS 陆续到达，prompt 长短不一，输出长短不一，多轮对话还共享
+同一个 system prompt。这一节把负载换成接近生产的样子（`_p121_real_workload.py`），在同一次
+运行里把服务侧的优化阶梯逐级量一遍，再用两台引擎交替配对（`_p123_real_pair.py`）把
+「最终版比原始版快多少」钉成能拿出去说的数字。
+
+#### 负载（`_p121_real_workload.py`）
+
+- 语料：仓库里 9 篇 md，共 **72 305 token**。每条请求 = 一段 **151 token 的共享 system prompt**
+  + 一段文档 + 不同的问题（qa 23 条 / doc_med 25 条 / doc_long 16 条，共 64 条）。
+- prompt p50 **320.5**、max **922**；输出到 EOS 为止、上限 128；到达是开环泊松（QPS=2/8/32，
+  `seed=1234`，三档 QPS 用同一组 prompt 与相对到达时刻）。
+- 引擎配置与 §0.17 的服务默认一致：`max_model_len=2048`、`prefill_tokens=1024`、
+  `prefill_batch=16`、`block_size=16`、`graph_step_high=32`、`alpha=0.5`、
+  `keep=o_proj,down_proj,k_proj,v_proj`、head 留 fp16。
+- int8 精度（12 条真实 prompt，`CALIB_LONG` 标定）：**rel 0.03861、top-1 100%、top-5 100%**。
+
+#### 阶梯（`data/real_workload_real.json`：一台引擎只升不降、64 条、6 臂）
+
+| arm | 加的东西 | qps=2 | qps=8 | qps=32 | 相对上一步（qps=8 / qps=32） |
+|---|---|---:|---:|---:|---:|
+| base | wave 准入 + eager（无图、无编译） | 88.6 | 167.5 | 231.4 | — |
+| cont | + continuous batching | 86.5 | 274.1 | 267.4 | 1.64× / 1.16× |
+| prefix | + 前缀缓存（共享 system prompt 命中） | 91.1 | 273.3 | 354.8 | 1.00× / 1.33× |
+| graph | + CUDA Graph | 88.0 | 330.1 | 559.7 | 1.21× / 1.58× |
+| compile | + torch.compile(decode) | 88.0 | 345.7 | 628.2 | 1.05× / 1.12× |
+| int8 | + int8 W8A8 | 92.0 | 345.3 | 433.4 | 1.00× / 0.69× |
+
+qps=2 时 wall 被 32 s 的到达间隔钉死（64 条 ÷ 2 qps = 32 s），tok/s 不反映能力 → 看延迟：
+
+| arm | TTFT p50 (ms, qps 2/8/32) | ITL p50 (ms, qps 2/8/32) | e2e p50 (ms, qps 2/8/32) |
+|---|---|---|---|
+| base | 2152 / 4598 / 4212 | 22.63 / 22.85 / 23.32 | 3551 / 8798 / 9021 |
+| cont | 54 / 61 / 2656 | 22.40 / 22.70 / 22.90 | 1017 / 1413 / 7502 |
+| prefix | 221 / 55 / 1166 | 22.29 / 22.54 / 23.74 | 1378 / 1361 / 4664 |
+| graph | 32 / 36 / 1341 | 8.35 / 8.40 / 10.52 | 368 / 419 / 3565 |
+| compile | 32 / 35 / 325 | 6.13 / 6.49 / 8.44 | 310 / 339 / 2677 |
+| int8 | 40 / 42 / 1318 | 5.35 / 5.49 / 7.40 | 302 / 324 / 4363 |
+
+前缀缓存真的命中：prefix 之后每臂 `prefix_hit_tokens` 9 104–9 165，prefill_tokens 从 24 563
+掉到 15 398–15 460，正好是「64 条 × 151 token 共享」那段；base/cont 的 hit=0。
+
+读法：**qps=8 是这台机器最舒服的一档**，真实负载下阶梯走完 167.5 → 345.3（2.06×），其中
+continuous batching 一个人就给了 1.64×（比等长负载下 §0.4 的 −3.6% 好看得多）；**qps=32 已经
+过载**，前缀缓存（1.33×）和图（1.58×）变成主角，而 int8 反而从 628.2 掉到 433.4（0.69×）
+——这不是「int8 慢」，见后面的配对与 `_p124`。
+
+#### 跨引擎配对：最终版比原始版快多少（`_p123_real_pair.py`）
+
+阶梯是一台引擎只升不降、每臂只有 1 轮，跨臂会被时钟漂移污染。这里把两个臂各建一台引擎放进
+**同一进程**，逐轮交替跑同一批请求、同一组到达时刻，逐轮相除再取中位。`base-final` 的 weak =
+base（wave+eager+无前缀），strong = 最终版（continuous+前缀+图+compile+int8）：
+
+| qps | weak r0 / r1 (tok/s) | strong r0 / r1 | round0 / round1 | 中位 |
+|---|---|---|---|---|
+| 2 | 91.0 / 88.0 | 88.9 / 92.9 | 0.977 / 1.056 | **1.017×** |
+| 8 | 199.6 / 214.8 | 345.9 / 331.9 | 1.733 / 1.545 | **1.639×** |
+| 32 | 377.7 / 284.7 | 615.6 / 441.6 | 1.630 / 1.551 | **1.590×** |
+
+延迟（weak → strong，r0/r1）：TTFT p50 1901/1568 → 48/41 ms（qps=2）、3142/2268 → 41/42（qps=8）、
+3690/3773 → 514/1254（qps=32）；ITL p50 25.9–27.5 → 5.43–8.81 ms；e2e p50 3218/2631 → 282/305
+（qps=2）、5124/4123 → 288/285（qps=8）、6353/6063 → 2223/3385（qps=32）。
+
+只换最后一级——compile 对 int8（`data/real_pair_compileint8.json`）：
+
+| qps | compile r0 / r1 | int8 r0 / r1 | round0 / round1 | 中位 |
+|---|---|---|---|---|
+| 2 | 86.1 / 87.0 | 86.4 / 88.9 | 1.004 / 1.022 | **1.013×** |
+| 8 | 349.2 / 362.6 | 355.8 / 361.3 | 1.019 / 0.996 | **1.008×** |
+| 32 | 832.7 / 803.1 | 741.9 / 594.5 | 0.891 / 0.740 | **0.816×** |
+
+qps=32 的明细（r0 / r1）：
+
+| | compile | int8 |
+|---|---|---|
+| tok/s | 832.7 / 803.1 | 741.9 / 594.5 |
+| TTFT p50 (ms) | 143 / 150 | 417 / 424 |
+| ITL p50 (ms) | 8.40 / 8.67 | 7.81 / 7.38 |
+| prefill ms / 调用 / 行 | 2415/71/73、2170/71/73 | 2794/75/77、2756/75/77 |
+| decode ms / 调用 | 981/146、1018/149 | 762/127、633/108 |
+| tokens | 2885 / 2627 | 2704 / 2044 |
+
+int8 的 decode 更快（ITL 7.4–7.8 对 8.4–8.7 ms；decode 段 762/633 对 981/1018 ms），但过载时
+它在**小 prefill** 上亏：r0 每次 prefill 34.0 ms → 37.3 ms（75 vs 71 次、77 vs 73 行），
+两轮 TTFT 从 143/150 抬到 417/424 ms，队列一放大就把吞吐从 832.7 拉到 741.9（r0 0.891×、
+r1 0.740×）。r1 int8 还多一批 EOS 提前结束（51 条对 37 条），token 数 2044 对 2627，
+这一轮的比值被额外拉低。
+
+#### 为什么 int8 在过载时亏：小 prefill 的 launch 钱（`_p122` / `_p124`）
+
+同一进程两台引擎、同形状对拍（int8 新配置 ÷ fp16，越小越慢）：
+
+| 形状（行×token） | `_p124` 实测 | 形状 | `_p122` 实测 |
+|---|---|---|---|
+| 1×64 | 1.120 | 16×64 | 0.848 |
+| 1×128 | 1.118 | 4×128 | 0.860 |
+| 1×192 | 1.219 | 16×128 | 0.804 |
+| 1×256 | 1.163 | 16×256 | 0.768 |
+| 1×320 | 1.222 | 1×512 | 0.919 |
+| 1×512 | 0.962 | 1×1024 | 0.832 |
+| 2×128 | 1.159 | | |
+| 4×128 | 0.888 | | |
+| 8×64 | 0.914 | | |
+| 16×64 | 0.865 | | |
+
+真实负载 qps=32 下每次 prefill 只有 **一行、~200 token**（前缀命中之后），正好落在 `_p124` 的
+「int8 更慢」区（1×64–1×320 全是 1.12–1.22×）；`_p122` 里 ≥512 token 的大块才是 int8 赚的
+（0.768–0.919×）。GPU 侧本身是赚的（`_p100_int8_scaling.py`：M=192 时 q 1.38×、gate/up 2.2×），
+慢在 **eager 下每个 Linear 多两次 Triton launch 的 CPU 开销**：72 个 Linear × 2 次 launch 摊在
+200 token 上就是 1.2× 的 prefill；排队后一个 37 ms 的 prefill 变成下游几百毫秒的 TTFT。
+
+#### chunked prefill 在真实负载上还是亏（`data/real_workload_real_chunk.json`）
+
+int8 臂、2 轮，`prefill_chunk` = 0/64/128/256：
+
+| chunk | qps=8 tok/s（r0 / r1） | qps=32 tok/s（r0 / r1） | pf_calls qps=8 | pf_calls qps=32 | TTFT p50 qps=32（r0 / r1） |
+|---|---|---|---|---|---|
+| 0 | 349.5 / 327.8 | 913.1 / 660.0 | 64 / 63 | 75 / 75 | 559 / 488 |
+| 64 | 272.2 / 280.9 | 425.8 / 462.6 | 127 / 106 | 127 / 124 | 1346 / 1050 |
+| 128 | 268.8 / 310.4 | 467.9 / 368.1 | 114 / 105 | 114 / 113 | 1770 / 1285 |
+| 256 | 298.4 / 337.5 | 541.2 / 630.7 | 92 / 90 | 98 / 97 | 1577 / 911 |
+
+prefill_tokens（15 398–15 459）与 hit（9 104–9 165）在所有 chunk 下完全一样——chunk 只改变
+调用次数与行数（64 → 127 次、64 → 286 行），把每次 prefill 切碎：吞吐除 chunk256@qps8 r1 的
+1.03× 外都在 0.47–0.95×，qps=32 的 TTFT p50 从 488–559 ms 抬到 911–1770 ms。
+**chunked prefill 在真实负载上全局最优仍是 0（不 chunk）**，与 §0.14 的等长负载结论一致。
+
+#### 结论（四句）
+
+1. 真实负载下最优版本对原始版：**qps=8 1.64×、qps=32 1.59×**；qps=2 吞吐被到达率钉死，
+   看延迟：TTFT 1901 → 48 ms（40×）、ITL 25.9 → 5.4 ms、e2e 3218 → 282 ms（11×）。
+2. 阶梯里最大的两块是 continuous batching（qps=8 **1.64×**）与 CUDA Graph（qps=32 **1.58×** /
+   qps=8 1.21×）；compile 只值 5–12%，前缀缓存给 qps=32 1.33×（命中的正是共享 system prompt 的 9.1k token）。
+3. int8 W8A8 不是免费：真实负载 qps=2/8 持平（1.008–1.013×），qps=32 **0.816×**——
+   小 prefill 的 launch 成本被过载队列放大。大 prefill（≥512 token/调用）才赚。
+4. chunked prefill 在真实负载上也是**全局最优 0**：不 chunk 1.00，chunk 64/128/256 只有 0.47–0.95×。
+
+#### 边界
+
+- 阶梯每臂只有 1 轮（一台引擎只升不降，int8 换掉 nn.Linear 后不可逆）；跨臂的 tok/s 夹着
+  时钟漂移，**对外只该引用配对表的数字**；`cal_before/cal_after` 在阶梯各臂 28–34 TFLOP/s 之间。
+- qps=2 时 wall 是到达间隔（~32 s），tok/s 不能当能力看；qps=32 时 TTFT 由排队主导。
+- 精度只测了「下一 token 的 top-1/top-5」（12 条真实 prompt），不是生成文本质量。
+- 64 条 / 9 篇 md 的语料是仓库里现成的，不是生产日志；QPS 2/8/32 三档不代表线上分布。
+
+```bash
+$PY _p121_real_workload.py --model "$M" --requests 64 --qps 2,8,32 --rounds 1 --tag real
+$PY _p123_real_pair.py     --model "$M" --pair base-final  --requests 64 --qps 2,8,32 --rounds 2 --tag basefinal
+$PY _p123_real_pair.py     --model "$M" --pair compile-int8 --requests 64 --qps 2,8,32 --rounds 2 --tag compileint8
+$PY _p122_prefill_ab.py    --model "$M"                 # 大块 prefill 的 int8/fp16
+$PY _p124_prefill_small.py --model "$M"                 # 真实负载的小块 prefill int8/fp16
+```
+
 ## 1. 这份代码验到什么程度
 
 **下面每一行的"结果"都是我在这台机器上真跑出来的数字，命令在第 8 节可以逐条复现。**
@@ -1897,6 +2052,29 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_p118_int8_share.py` | 185 | 步内消融：int8 那块的占比（head 与 residual 各多少 ms） |
 | `_p119_kernel_floor.py` | 97 | kernel 地板：行量化 / int8 GEMM / bias，CUDA Graph 回放 100 次 |
 | `_p120_graph_wide.py` | 110 | 宽图尺寸 vs 2 的幂图：192 行路由到 192 图 vs 256 图 |
+| `_p121_real_workload.py` | 555 | 真实负载：9 篇 md 语料 + 151 token 共享 system prompt + 开环泊松到达 + 变长输入输出；阶梯 6 臂、同一次运行（§0.18） |
+| `_p122_prefill_ab.py` | 75 | 大块 prefill 的 int8/fp16 同进程对拍（§0.18 表） |
+| `_p123_real_pair.py` | 187 | 真实负载的跨引擎配对（base-final / compile-int8，两台引擎交替 2 轮） |
+| `_p124_prefill_small.py` | 92 | 真实负载形状的小块 prefill（1×64…1×320、2/4/8/16 行）int8/fp16 对拍 |
+| `_w144_real.sh` | 10 | 跑 `_p121_real_workload.py`（64 条、QPS 2/8/32、6 臂） |
+| `_w145_show_real.py` | 25 | 把 `data/real_workload_real.json` 打成阶梯表 |
+| `_w146_detail.py` | 9 | 打印某个 QPS 档的明细（步长/前缀命中/统计） |
+| `_w147_prefill_ab.sh` | 6 | 跑 `_p122_prefill_ab.py` |
+| `_w148_real_ci.sh` | 9 | qps=32 的 compile/int8 聚焦重跑（加计时后） |
+| `_w149_show_ci.py` | 10 | 打印聚焦重跑的明细 |
+| `_w150_chunk_real.sh` | 9 | 跑 `_p121` 的 chunk 扫描（int8 臂、chunk 0/64/128/256） |
+| `_w151_show_real.py` | 32 | 通用：打印 real JSON 的 runs（可传文件/臂名过滤） |
+| `_w152_real_pair.sh` | 8 | 跑 `_p123` base-final 配对 |
+| `_w153_real_pair_ci.sh` | 8 | 跑 `_p123` compile-int8 配对 |
+| `_w154_show_ttft.py` | 24 | 打印 TTFT 分档（看 int8 的 TTFT 异常） |
+| `_w155_steps.py` | 19 | 打印每轮步骤数与步长分布 |
+| `_w156_scaling.py` | 14 | 跑 `_p100_int8_scaling.py` 的形状扫描 |
+| `_w157_prefill_small.sh` | 6 | 跑 `_p124_prefill_small.py` |
+| `_w158_tables.py` | 26 | 把 §0.18 四个 JSON 的附加计数打成 markdown 行 |
+| `_w159_pair_tables.py` | 22 | 打印 §0.18 配对 JSON 的每轮明细 |
+| `_w160_keys.py` | 9 | 看 §0.18 JSON 的字段名（写 README 用） |
+| `_w161_chunk_t.py` | 15 | 打印 chunk 扫描的 TTFT/ITL |
+| `_w162_acc_keys.py` | 8 | 看各 real JSON 的 acc 字段 |
 | `_p81_int8_scan.py` | 158 | 端到端并发扫描（192/256/384/512），每档同进程两臂 + 时钟归一 |
 | `_p82_long_ctx.py` | 255 | 长上下文：单条 1k→32k 的 TTFT/ITL、池子能开多大、撞墙是排队还是报错 |
 | `_p83_kv_q8_gqa.py` | 123 | int8 KV 的三臂对拍：fp16 GQA / int8 GQA / 旧 int8 逐头（§0.13 表） |
