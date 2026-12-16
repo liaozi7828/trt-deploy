@@ -266,8 +266,23 @@ def build_engine(args):
     if args.kv_dtype == "int8":
         eng.calibrate(eng.tokenizer(args.calib_prompt)["input_ids"],
                       margin=args.calib_margin)
+    if args.int8_weights:
+        # 标定必须在 enable_int8 之前（量化之后 hook 收到的是 int8 模块的入口）。
+        sm = (eng.calibrate_int8(eng.tokenizer(args.int8_calib_prompt)["input_ids"],
+                                 alpha=args.int8_alpha)
+              if args.int8_alpha > 0 else None)
+        keep = tuple(s for s in args.int8_keep.split(",") if s)
+        n = eng.enable_int8(layers=True, head=args.int8_head, keep=keep, smooth=sm)
+        print(f"  int8 权重：{n} 个 Linear 换掉（head "
+              f"{'int8' if args.int8_head else 'fp16'}，留 fp16 {keep or '无'}，"
+              f"alpha {args.int8_alpha}）")
+    if args.compile_decode:
+        # 硬约束：先编译、再捕获图（enable_compile_decode 会把旧图清掉）。
+        eng.enable_compile_decode()
     if args.graph:
-        eng.capture()
+        sizes = (PagedEngine.wide_graph_sizes(args.max_running, args.graph_step_high)
+                 if args.graph_step_high > 0 else None)
+        eng.capture(sizes)
         print(f"  CUDA Graph：{len(eng.graph_sizes)} 张（行数 {list(eng.graph_sizes)}）")
     return eng
 
@@ -322,6 +337,21 @@ def main(argv=None) -> int:
                     help="int8 KV 的标定样本（默认约 200 token；短样本会让 per-channel 低估）")
     ap.add_argument("--calib-margin", type=float, default=1.0,
                     help="scale 安全系数（≥1，短样本时可抬到 1.2–1.5 兜底）")
+    ap.add_argument("--int8-weights", action="store_true",
+                    help="把层内 Linear 换成 int8 W8A8（保留哪些 fp16 见 --int8-keep）")
+    ap.add_argument("--int8-keep", default="o_proj,down_proj,k_proj,v_proj",
+                    help="int8 时保留 fp16 的子模块名（逗号分隔）：k/v 的 N=128 太窄，"
+                         "量化反而更慢；o/down 是精度敏感项")
+    ap.add_argument("--int8-head", action="store_true",
+                    help="LM head 也量化成 int8（默认留 fp16：量化 head 会掉好几个点）")
+    ap.add_argument("--int8-alpha", type=float, default=0.5,
+                    help="SmoothQuant 平滑指数（0=不做平滑，只做 W8A8）")
+    ap.add_argument("--int8-calib-prompt", default=calib_text.CALIB_LONG,
+                    help="int8 权重标定样本（默认约 200 token，与 KV 标定同一条）")
+    ap.add_argument("--compile-decode", action="store_true",
+                    help="decode 一步用 torch.compile 编（实测 +10%%；必须先编译再捕获图）")
+    ap.add_argument("--graph-step-high", type=int, default=0,
+                    help="capture 的图尺寸在 256 行以上每多少行一张（0=只用 2 的幂）")
     ap.add_argument("--no-prefix-cache", action="store_true")
     ap.add_argument("--no-warmup", action="store_true",
                     help="跳过启动预热（只在你确定要测冷启动时用）")
@@ -332,6 +362,10 @@ def main(argv=None) -> int:
         ap.error("--engine real 时必须给 --model")
     if args.engine == "fake" and args.kv_dtype == "int8":
         ap.error("--engine fake 不支持 --kv-dtype int8（没有 KV 池可量化）")
+    if args.engine == "fake" and args.int8_weights:
+        ap.error("--engine fake 不支持 --int8-weights（桩引擎没有可量化的 Linear 层）")
+    if args.engine == "fake" and args.compile_decode:
+        ap.error("--engine fake 不支持 --compile-decode")
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 

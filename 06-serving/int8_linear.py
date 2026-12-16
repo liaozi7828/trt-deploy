@@ -1,12 +1,12 @@
-"""W8A8：权重逐输出通道 int8、激活逐 token int8，激活量化融进 GEMM kernel。
+"""W8A8：权重逐输出通道 int8、激活逐 token int8，一行一个量化 kernel + 一个 int8 GEMM。
 
 三条实测教训（都在 `_p65`–`_p74` 里）：
   1. `torch._int_mm` 出的 int32 要在外面反量化，head 上光 epilogue 就 9.1 ms —— 必须融进
      kernel 的 epilogue；
   2. 激活在 kernel 外先量化成 int8 也不行：`(x.abs().float().amax + div + round + clamp +
      to(int8))` 是六七个独立 kernel，512×896 一次要 0.11–0.39 ms，乘以每层 5 个 GEMM×24 层
-     就是 13 ms —— 比省下的算力还多。现在改成 kernel 里把 fp16 的 A 现转 int8：
-     外面只留一次 `amax` 归约；
+     就是 13 ms —— 比省下的算力还多。现在改成 `_quant_rows` 一个 kernel 出 int8 + 每行
+     scale（SmoothQuant 的 `1/s` 也直接在里面乘，不再单独铺一个逐元素 mul kernel）；
   3. int8 有 7 位尾数，单 GEMM rel 1.1%（fp8 e4m3 只有 3 位、3.7%，进模型直接崩）。
      精度上真正的杠杆是"哪些层不进 int8"：down_proj 单独量化就到 top-1 85.9%，留在
      fp16 后 92%，再叠 SmoothQuant（alpha=0.5）更稳。
@@ -66,8 +66,14 @@ def _w8a8_mm(
 
 
 @triton.jit
-def _quant_rows(X, Q, S, M, K, stride_x, BLOCK_K: tl.constexpr):
-    """一行一个 program：扫两遍，先求 absmax，再写 int8 + 每行 scale。"""
+def _quant_rows(X, Q, S, INV, M, K, stride_x,
+                BLOCK_K: tl.constexpr, HAS_INV: tl.constexpr):
+    """一行一个 program：扫两遍，先求 absmax（顺手乘 SmoothQuant 的 1/s），再写 int8 + 每行 scale。
+
+    `x * inv` 之后必须回落到 fp16 再转 fp32：旧的实现是在外面做 `flat * inv_s`（fp16×fp16
+    出 fp16），这里留在 f32 会让舍入差一档 —— 实测 64 行 top-1 从 96.9% 掉到 93.8%，
+    回落后逐位一致。多这一条 cast 不花钱（仍在同一个 kernel 里）。
+    """
     row = tl.program_id(0)
     if row < M:
         offs = tl.arange(0, BLOCK_K)
@@ -75,24 +81,34 @@ def _quant_rows(X, Q, S, M, K, stride_x, BLOCK_K: tl.constexpr):
         amax = 0.0
         for k0 in range(0, K, BLOCK_K):
             idx = k0 + offs
-            x = tl.load(base + idx, mask=idx < K, other=0.0).to(tl.float32)
+            m = idx < K
+            x = tl.load(base + idx, mask=m, other=0.0).to(tl.float32)
+            if HAS_INV:
+                x = (x * tl.load(INV + idx, mask=m, other=0.0).to(tl.float32)).to(tl.float16).to(tl.float32)
             amax = tl.maximum(amax, tl.max(tl.abs(x)))
         s = tl.maximum(amax / 127.0, 1e-12)
         for k0 in range(0, K, BLOCK_K):
             idx = k0 + offs
             m = idx < K
-            x = tl.load(base + idx, mask=m, other=0.0).to(tl.float32) / s
+            x = tl.load(base + idx, mask=m, other=0.0).to(tl.float32)
+            if HAS_INV:
+                x = (x * tl.load(INV + idx, mask=m, other=0.0).to(tl.float32)).to(tl.float16).to(tl.float32)
+            x = x / s
             x = x + tl.where(x >= 0, 0.5, -0.5)
             xi = tl.minimum(tl.maximum(x.to(tl.int32), -128), 127)
             tl.store(Q + row * stride_x + idx, xi.to(tl.int8), mask=m)
         tl.store(S + row, s)
 
 
-def quant_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quant_rows(x: torch.Tensor,
+               inv_s: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     M, K = x.shape
     q = torch.empty((M, K), device=x.device, dtype=torch.int8)
     s = torch.empty((M,), device=x.device, dtype=torch.float32)
-    _quant_rows[(M,)](x, q, s, M, K, x.stride(0), BLOCK_K=1024)  # pyright: ignore[reportArgumentType]
+    _quant_rows[(M,)](  # pyright: ignore[reportCallIssue]
+        x, q, s, x if inv_s is None else inv_s,
+        M, K, x.stride(0), BLOCK_K=1024, HAS_INV=inv_s is not None,  # pyright: ignore[reportArgumentType]
+    )
     return q, s
 
 
@@ -116,9 +132,9 @@ def _launch(x8: torch.Tensor, w8: torch.Tensor, sx: torch.Tensor, sw: torch.Tens
 
 
 def w8a8_mm(x: torch.Tensor, w8: torch.Tensor, sw: torch.Tensor,
-            block_n: int = 128) -> torch.Tensor:
+            block_n: int = 128, inv_s: torch.Tensor | None = None) -> torch.Tensor:
     """x: (M, K) fp16 → (M, N) fp16。两个 kernel：行量化 + int8 GEMM。"""
-    x8, sx = quant_rows(x)
+    x8, sx = quant_rows(x, inv_s)
     return _launch(x8, w8, sx, sw, block_n)
 
 
@@ -160,9 +176,7 @@ class Int8Linear(nn.Module):
         flat = x.reshape(-1, shape[-1])
         if flat.dtype != torch.float16:
             flat = flat.to(torch.float16)
-        if self.inv_s is not None:
-            flat = flat * self.inv_s
-        out = w8a8_mm(flat, self.w8, self.sw)
+        out = w8a8_mm(flat, self.w8, self.sw, inv_s=self.inv_s)
         if self.bias is not None:
             out = out + self.bias
         return out.view(*shape[:-1], self.out_features)

@@ -5,6 +5,7 @@
 #   MODEL=~/models/Qwen2.5-0.5B-Instruct bash run_server.sh
 #   MAX_RUNNING=16 NUM_BLOCKS=2048 bash run_server.sh      # 小机器 / 省显存
 #   GRAPH=0 KV_DTYPE=int8 bash run_server.sh
+#   INT8_WEIGHTS=0 COMPILE=0 bash run_server.sh           # 关掉 int8 权重 / compile(decode)
 #
 # 只做四件事：找解释器 → 找模型目录 → 检查依赖 → 起 server.py。
 # 不装依赖（那是 requirements-serving.txt 的事，别把两件事混在一个脚本里）。
@@ -13,13 +14,20 @@ set -euo pipefail
 PY="${PY:-$HOME/.venvs/torch/bin/python}"
 PORT="${PORT:-8000}"
 # 默认容量：512 行 + 16384 块（ctx 512 时 512 条刚好装下，KV 池约 3 GiB）。
-# 想让吞吐回去就显式压到 192 行（每行更便宜，11961 对 9142 tok/s）：
+# 想低延迟就显式压到 192 行（TTFT 0.87 s 对 1.5 s；修掉前缀假命中后吞吐 9587 对 10047 tok/s）：
 #   MAX_RUNNING=192 NUM_BLOCKS=8192 bash run_server.sh
 NUM_BLOCKS="${NUM_BLOCKS:-16384}"
 BLOCK_SIZE="${BLOCK_SIZE:-16}"
 MAX_RUNNING="${MAX_RUNNING:-512}"
 KV_DTYPE="${KV_DTYPE:-fp16}"
 GRAPH="${GRAPH:-1}"
+# 最优版默认：int8 W8A8 权重（q/gate/up，k/v/o/down 与 head 留 fp16）+
+# decode 的 torch.compile + 宽图尺寸。哪一项不想要就把它设 0。
+INT8_WEIGHTS="${INT8_WEIGHTS:-1}"
+INT8_KEEP="${INT8_KEEP:-o_proj,down_proj,k_proj,v_proj}"
+INT8_ALPHA="${INT8_ALPHA:-0.5}"
+COMPILE="${COMPILE:-1}"
+GRAPH_STEP_HIGH="${GRAPH_STEP_HIGH:-32}"
 
 die() { echo "[FAIL] $*" >&2; exit 1; }
 
@@ -68,7 +76,7 @@ fi
 # ---- 依赖 + 纯 Python 自检（服务起不来时先看这里，比看 uvicorn 的栈快）----
 echo "[1/2] 依赖与模块自检"
 "$PY" - <<'PY' || exit 1
-import importlib, sys
+import importlib.util, sys
 missing = [m for m in ("torch", "transformers", "fastapi", "uvicorn", "httpx")
            if importlib.util.find_spec(m) is None]
 if missing:
@@ -76,14 +84,17 @@ if missing:
     print("        " + sys.executable + " -m pip install -r requirements-serving.txt",
           file=sys.stderr)
     raise SystemExit(1)
-import blocks, sched, runtime, protocol, kvquant, stats, workload  # noqa: F401
-print("  依赖齐全 · blocks/sched/runtime/protocol/kvquant/stats/workload 可导入")
+import blocks, scheduler, runtime, protocol, kvquant, stats, workload  # noqa: F401
+print("  依赖齐全 · blocks/scheduler/runtime/protocol/kvquant/stats/workload 可导入")
 PY
 
 echo "[2/2] 起服务 http://0.0.0.0:$PORT  （模型 $MODEL）"
 ARGS=(--model "$MODEL" --host 0.0.0.0 --port "$PORT"
       --num-blocks "$NUM_BLOCKS" --block-size "$BLOCK_SIZE"
       --max-running "$MAX_RUNNING" --kv-dtype "$KV_DTYPE")
+[[ "$INT8_WEIGHTS" == "1" ]] && ARGS+=(--int8-weights --int8-keep "$INT8_KEEP" --int8-alpha "$INT8_ALPHA")
+[[ "$COMPILE" == "1" ]] && ARGS+=(--compile-decode)
 [[ "$GRAPH" == "1" ]] && ARGS+=(--graph)
+[[ "$GRAPH" == "1" && "$GRAPH_STEP_HIGH" != "0" ]] && ARGS+=(--graph-step-high "$GRAPH_STEP_HIGH")
 [[ "$KV_DTYPE" == "int8" ]] && ARGS+=(--calib-prompt "请用一句话介绍你自己。")
 exec "$PY" server.py "${ARGS[@]}"

@@ -639,6 +639,30 @@ class PagedEngine:
             torch.cuda.synchronize()
             self._graphs[s] = g
 
+    @staticmethod
+    def wide_graph_sizes(max_rows: int, step_high: int = 32) -> tuple[int, ...]:
+        """1,2,4,...,64，再每 16 行到 256，之后每 `step_high` 行一张，最后补 max_rows。
+
+        比 `default_graph_sizes`（只用 2 的幂）细一档：192 行会被路由到 256 的图、
+        白算 64 行（§0.6 记过这个坑，>2 倍浪费）。代价是图张数与显存/捕获时间。
+        """
+        out: list[int] = []
+        s = 1
+        while s <= min(64, max_rows):
+            out.append(s)
+            s *= 2
+        x = (out[-1] if out else 0) + 16
+        while x <= min(256, max_rows):
+            out.append(x)
+            x += 16
+        x = out[-1] if out else 0
+        while x + step_high <= max_rows:
+            x += step_high
+            out.append(x)
+        if max_rows not in out:
+            out.append(max_rows)
+        return tuple(sorted(set(out)))
+
     def enable_compile_decode(self) -> None:
         """把 decode 一步换成 inductor 编过的版本（prefill 仍是 eager）。
 
@@ -656,6 +680,11 @@ class PagedEngine:
                 f"torch.compile 只在 cuda 上验证过，当前 {self.device}")
         if self.decode_model is not self.model:
             return                       # 已经编过，重复调用没有副作用
+        # 多尺寸图每个尺寸各编一次：dynamo 默认 recompile_limit=8，图一多就顶到上限、
+        # 超出的尺寸静默退回 eager（`_p22_limit.py` 记过这个坑，会被误当成"图变慢"）。
+        cfg = torch._dynamo.config                      # pyright: ignore[reportPrivateImportUsage]
+        cfg.recompile_limit = max(int(cfg.recompile_limit), 64)
+        cfg.cache_size_limit = max(int(cfg.cache_size_limit), 64)
         self.decode_model = torch.compile(  # pyright: ignore[reportAttributeAccessIssue]
             self.model, mode="default", dynamic=False, fullgraph=False)
         self._graphs.clear()

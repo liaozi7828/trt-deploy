@@ -1,0 +1,19 @@
+{
+ "M": 192,
+ "K": 896,
+ "n": 100,
+ "items": {
+  "quant_rows": 0.0022,
+  "quant_rows_inv": 0.0026,
+  "quant_rows_inv2": 0.0024,
+  "gemm_q": 0.0072,
+  "gemm_q_tflops": 43.09,
+  "gemm_gate": 0.021,
+  "gemm_gate_tflops": 79.84,
+  "gemm_up": 0.021,
+  "gemm_up_tflops": 79.68,
+  "add_bias_192x896": 0.0033,
+  "fp16_q": 0.0134,
+  "fp16_gate": 0.066
+ }
+}

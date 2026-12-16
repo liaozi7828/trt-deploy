@@ -135,7 +135,7 @@ def tile_sweep(m: int, n: int, k: int) -> list[dict]:
                 x8.stride(0), x8.stride(1), w8.t().stride(0), w8.t().stride(1),
                 c.stride(0), c.stride(1),
                 BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=64, GROUP_M=8,
-                num_warps=4, num_stages=3,
+                num_warps=4, num_stages=3,  # pyright: ignore[reportCallIssue]  # triton 启动参数
             )
             return c
 

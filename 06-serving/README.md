@@ -556,9 +556,11 @@ kernel，各 20 次取中位（`_p39_kv_bytes.py`）：
 要低延迟时显式压回 `192 / 8192`：
 
 ```bash
-MAX_RUNNING=192 NUM_BLOCKS=8192 bash run_server.sh      # 9.6k tok/s，TTFT 0.87 s
-MAX_RUNNING=512 NUM_BLOCKS=16384 bash run_server.sh     # 9.3-10.0k tok/s，TTFT 1.5 s
+INT8_WEIGHTS=0 MAX_RUNNING=192 NUM_BLOCKS=8192 bash run_server.sh   # 9.6k tok/s（fp16 权重），TTFT 0.87 s
+INT8_WEIGHTS=0 MAX_RUNNING=512 NUM_BLOCKS=16384 bash run_server.sh  # 9.3-10.0k tok/s（fp16），TTFT 1.5 s
 ```
+
+（这两行是 fp16 权重的数；**现在的默认已经是 int8 W8A8**（§0.17），192 行端到端配对 1.1–1.2×。）
 
 这一步之后真正剩下的杠杆是"每行要干的活"：多 token 解码（一次 KV 读服务多个 token）
 或换更小的数值格式 —— 两条都要重验 token 一致性。
@@ -776,8 +778,9 @@ prefill 也快了（`_p79_prefill_int8.py`，16 行 × 64 token）：81.89 → 7
 2. **"算力瓶颈"没有真正解开**：单个 GEMM 快 1.25–2.79 倍、一步快 11–19%，端到端配对 **1.16–1.21×**
    （`_p114`，192 并发，两台引擎驻留交替）；更早的端到端因"建一台跑一台"的噪声被判成"没赚到"。
    原因是 step 里 GEMM 只占 27%，加并发只能让 decode 的占比变大，不能提高那个 27%。
-3. 所以**没进默认路径**：`enable_int8()` 留着（`enable_int8(keep=("o_proj","down_proj","k_proj","v_proj"), head=False)`
-   是现采纳的那一档，96.9% top-1），默认仍是 fp16。要走这条路，得接受那约 3% 的下一 token 偏差，
+3. 当时**没进默认路径**：`enable_int8()` 留着（`enable_int8(keep=("o_proj","down_proj","k_proj","v_proj"), head=False)`
+   是现采纳的那一档，96.9% top-1），默认仍是 fp16。**§0.17 已经把它接成服务默认路径**
+   （`run_server.sh` 默认 `INT8_WEIGHTS=1`）：要接受那约 3% 的下一 token 偏差，
    或者换更细的分块 scale（`_p71`：分块能到 90.6%，但 kernel 慢 1.40×，等于白干）。
 
 ```bash
@@ -1218,6 +1221,122 @@ warnings**，四类根因，没有一个是运行时 bug，全是类型推断：
 同时 `_selftest.py` / `_selftest_runtime.py` / `_w23_check.py`（17 项静态接线）/
 `_selftest_kernel.py`（GPU 10 节，默认与 `QKV_FUSED=1` 两种）全部通过。
 
+### 0.17 把 int8 权重接进服务的最优版：精度 96.9%，一步 0.84–0.89×（`_p117`–`_p120`、`_w132`–`_w134`）
+
+§0.11 当时的结论是"int8 没进默认路径（默认仍 fp16）"。用户问：既然精度和速度都能接受，
+为什么不把它接进最优版、再压一压？这一节做三件事——把它接成**服务默认路径**、
+把剩下能省的 kernel 融掉、量出最终版本的账。
+
+#### 做了哪些改动（服务默认 = int8 W8A8 + compile(decode) + 宽图尺寸 + 批量 prefill + 前缀缓存）
+
+1. `int8_linear.py`：SmoothQuant 的 `1/s` 乘**融进 `_quant_rows`**（不再在 forward 里做一次
+   全量 fp16 乘）。逐位一致：64 行 ctx 320 上 rel/top-1/top-5 与融合前完全相同
+   （0.0346 / 96.9% / 95.6%，`data/int8_qgu_acc64_fused_acc.json`）。`Int8Linear.forward`
+   只剩两个 kernel：行量化（含平滑）+ int8 GEMM（epilogue 里乘两个 scale 写 fp16）。
+2. `engine.py`：新增 `PagedEngine.wide_graph_sizes(max_rows, step_high=32)`（1,2,4,…,64、
+   每 16 到 256、之后每 `step_high` 一张、最后补 `max_rows`）；`enable_compile_decode` 把
+   dynamo 的 `recompile_limit`/`cache_size_limit` 提到 64（图一多就顶到默认 8，超出的尺寸
+   静默退回 eager）。顺手修一处缩进：`capture()` 里 `self._graphs[s] = g` 必须留在 `for s`
+   循环内 —— 否则多尺寸图只留下最后一张，"多尺寸"名存实亡（冒烟日志漏成 `1 张 [16]` 才抓到）。
+3. `server.py`：`build_engine` 的调用顺序是硬约束 —— KV 标定 → `calibrate_int8` →
+   `enable_int8` → `enable_compile_decode` → `capture(wide_graph_sizes)`；新 flag
+   `--int8-weights --int8-keep --int8-head --int8-alpha --int8-calib-prompt --compile-decode --graph-step-high`。
+4. `run_server.sh`：默认 `INT8_WEIGHTS=1 INT8_KEEP=o_proj,down_proj,k_proj,v_proj INT8_ALPHA=0.5
+   COMPILE=1 GRAPH_STEP_HIGH=32`；顺手修掉预检的两行老 bug（`import importlib` 没有导入
+   `util`、`import sched` 在改名 `scheduler` 之后就不存在了），否则 `bash run_server.sh`
+   直接死在 `[1/2]`。
+
+#### 精度（确定性口径，64 行 ctx 320，fp16 两遍 rel = 0）
+
+| 配置 | int8 的 Linear | rel | top-1 |
+|---|---|---|---|
+| 旧配置（留 o/down + head fp16） | 120 | 0.0401 | 90.6% |
+| **现默认（留 o/down/k/v + head fp16）** | 72 | **0.0346** | **96.9%** |
+
+代价是约 3 个点的下一 token 偏差（192 行那一档 top-1 两边都是 93.2%）。
+
+#### 一步与 kernel 地板（`_p80` 重跑 / `_p119`）
+
+同进程、同一张图、交替（新配置）：
+
+| 行数 | fp16 | int8 | int8/fp16 |
+|---|---|---|---|
+| 128 | 14.551 | 12.948 | 0.890（fp16 复测 14.953） |
+| 192 | 19.389 | 17.343 | 0.894（复测 18.771） |
+| 256 | 21.536 | 18.008 | 0.836（复测 19.566） |
+
+（绝对值比 §0.11 的 12.0/16.7/22.6 ms 高一截：不同时段时钟不同，比值才可比。）
+
+kernel 地板（`_p119_kernel_floor.py`，M=192、CUDA Graph 里同一个 kernel 连调 100 次再回放）：
+
+| | 时间 | 备注 |
+|---|---|---|
+| 行量化 `quant_rows_inv` | 2.2–2.6 µs | 72 个 Linear 合计 ≈ **0.17 ms/步** |
+| int8 GEMM q (896×896) | 7.2 µs（43.1 TF/s） | fp16 `F.linear` 13.4 µs |
+| int8 GEMM gate/up (4864×896) | 21 µs（79.8 TF/s） | fp16 66 µs |
+| bias 加（24× q_proj，192×896） | 3.3 µs | 合计 0.08 ms/步 |
+
+⇒ int8 部分已经没什么可再压：融合 bias、gate/up 共享一次量化最多值 0.06–0.24 ms（≤2% 一步）。
+`_p118_int8_share.py` 的步内消融（192 行 ctx 384，满编 10.836 ms）测到：head（fp16 lm_head）约
+1.1 ms；把层内 GEMM 全关的 `residual_only` 约 3.8 ms（attention + norm + staging）。
+
+`_p120_graph_wide.py` 单独量"宽图"哪一项（192 行、ctx 384、fp16 两引擎同进程交替 3 轮）：
+2 的幂路由（192 行 → 256 图）16.60–17.42 ms，宽尺寸路由（→ 192 图）13.52–13.98 ms，
+**中位 0.814×（归一 0.817×）⇒ 宽图对 192 行一步省 18%**（`server.py` 的 `GRAPH_STEP_HIGH=32`
+默认走的就是它）。
+
+#### 服务端冒烟（`_w132_smoke.sh`，MAX_RUNNING=16 / 1024 块，默认 int8+compile+图）
+
+- 起服务 22 s（编译缓存热）/ 125 s（冷），日志：`int8 权重：72 个 Linear 换掉（head fp16，留 fp16
+  ('o_proj', 'down_proj', 'k_proj', 'v_proj')，alpha 0.5）`、`CUDA Graph：5 张（行数 [1, 2, 4, 8, 16]）`；
+- 非流式 chat 24 token 正常（TTFT 617 ms、ITL 5.3 ms），流式 6 个 data 帧，`/metrics` 正常，显存 3153 MiB。
+
+#### 最终端到端（`_p114_int8_e2e_pair.py`，192 并发、prompt 256 共享 192、输出 128，两台引擎驻留交替两轮）
+
+（`_w134_pair.sh`，192 并发、prompt 256 共享 192、输出 128、`--no-prefix-cache`、两台引擎同时驻留、交替 2 轮）
+
+| 轮 | arm | tok/s | 一步 ms | TTFT p50 | 归一 tok/s |
+|---|---|---|---|---|---|
+| 0 | fp16 | 3533.3 | 17.67 | 3029.6 | 3512.7 |
+| 0 | int8 | 6627.9 | 12.21 | 1094.8 | 6613.1 |
+| 1 | int8 | 6675.7 | 11.95 | 1087.1 | 6742.7 |
+| 1 | fp16 | 5411.6 | 14.14 | 1350.3 | 5391.9 |
+
+配对（int8/fp16）：**round 0 = 1.876×（归一 1.883×）、round 1 = 1.234×（归一 1.251×）**。
+int8 两轮 12.21/11.95 ms 很稳，fp16 两轮 17.67/14.14 ms 差 25% —— 所以老实说：
+**保守 1.2–1.3×、乐观 1.9×**。这份负载关掉了前缀缓存（prefill_tokens 49152 = 192×256），
+所以绝对 tok/s 比 §0.8 的 9587 低（那里 prefill 只算 15360）；要开前缀缓存的服务口径，
+看 §0.11 的同一组配对（1.16–1.21×）。
+
+#### 最终版本各项优化的提升幅度（汇总）
+
+| 优化 | 口径 | 终点 | 相对上一步 |
+|---|---|---|---|
+| 基线（eager，无图） | §0.4，48 条 | 472.7 tok/s | — |
+| + CUDA Graph | 同上 | 871.4 | **1.84×** |
+| + continuous batching | 同上 | 840.1 | −3.6%（噪声，这份负载不赚） |
+| + 前缀缓存 | 同上 | 878.8 | +4.6% |
+| + chunked prefill | 同上 | 736.7 | −16.2%（**否决**，§0.14 再证） |
+| + decode torch.compile | 同上 | 969.7 | **+10.3%** |
+| + 批量 prefill（`prefill_rows`） | §0.6，48 条 | 1631.9 | **1.80×** |
+| + 每步一次 H2D（`_stage_many`） | 同上 | 2488.3 | **1.52×** |
+| + 迟到前缀命中（`_adopt_prefix`） | 同上 | 4618.1 | **1.86×** |
+| + 并发 96 行 | 同上 | 6170.7 | **1.34×** |
+| + 192 行 / 8192 块（修假命中后） | §0.8 / §0.10 | 9587.2 | 1.55×（换负载） |
+| + 512 行 / 16384 块（修假命中后） | §0.10 | 10046.8–12340.5 | 1.05× |
+| **+ int8 W8A8（现默认，192 行）** | §0.17 | 见上表 | **1.1–1.2×** |
+
+kernel 级：staging 11.5×（§0.8）、GQA attention 1.054×、int8 W8A8 单形状 1.54×（§0.11）、
+int8 KV 的 decode kernel 1.22–1.38× / 池 2× 容量（§0.13）、宽图尺寸 **0.814×**（§0.17 `_p120`）。
+
+```bash
+$PY _p119_kernel_floor.py --model "$M"                 # 行量化 / int8 GEMM 的地板
+$PY _p118_int8_share.py   --model "$M"                 # 一步里 int8 那块的占比（消融）
+$PY _p120_graph_wide.py   --model "$M" --rows 192      # 宽图 vs 2 的幂图
+$PY _p114_int8_e2e_pair.py --model "$M" --rounds 2 --head-fp16 --keep o_proj,down_proj,k_proj,v_proj
+bash _w132_smoke.sh                                    # 起服务冒烟（int8 权重 + compile + 图）
+```
+
 ## 1. 这份代码验到什么程度
 
 **下面每一行的"结果"都是我在这台机器上真跑出来的数字，命令在第 8 节可以逐条复现。**
@@ -1316,6 +1435,11 @@ curl -sN localhost:8000/v1/chat/completions -H 'content-type: application/json' 
   "messages":[{"role":"user","content":"用一句话解释 KV cache"}],
   "max_tokens":32}'
 ```
+
+`bash run_server.sh` 是更省事的入口：默认 **512 行 / 16384 块 / fp16 KV + int8 W8A8 权重
+（`INT8_WEIGHTS=1`，72 个 Linear，head 留 fp16）+ decode compile + 宽图尺寸**；不想要哪项就
+`INT8_WEIGHTS=0` / `COMPILE=0` / `GRAPH_STEP_HIGH=0`。启动先标定 int8（默认长标定文本）、
+再编译/捕图，冷启动约 2 分钟、热（编译缓存命中）约 20 秒（§0.17 的冒烟）。
 
 `/v1/chat/completions` 是 OpenAI 兼容面（流式 SSE / 非流式）；`/v1/stream` 是**压测专用**接口，
 收发裸 token id、绕开 tokenizer；`/metrics` 是手写的 Prometheus 文本。
@@ -1732,8 +1856,8 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `kvquant.py` | 208 | KV 显存账、per-channel INT8 标定、粒度选择 |
 | `calib_text.py` | 46 | 标定样本（短/长两档 + 长度阈值，附四象限实测表） |
 | `paged_attn.py` | 880 | Triton kernel：decode / decode-int8 / prefill + 写入 + gather 兜底 |
-| `engine.py` | 845 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph + `patch()/unpatch()` |
-| `server.py` | 374 | FastAPI：流式/非流式、`/metrics`、`/v1/stream`、`--engine fake`、预热 |
+| `engine.py` | 880 | Qwen2.5 + 分页池 + 可选整步 CUDA Graph + `wide_graph_sizes` + `patch()/unpatch()` |
+| `server.py` | 408 | FastAPI：流式/非流式、`/metrics`、`/v1/stream`、`--engine fake`、预热、int8/compile/宽图 flag |
 | `client.py` | 214 | 异步压测客户端（open/closed loop，读 SSE 计时） |
 | `run_bench.py` | 321 | 到达率→吞吐→尾延迟扫描；`--engine fake` 可无卡跑 |
 | `_selftest.py` | 516 | 纯 Python：分配器/调度/前缀/抢占/波次准入/CoW/失败路径 |
@@ -1761,7 +1885,7 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_p25_shape.py` | 72 | 形状上限：cuBLAS 在 M=64…2048 下的 TFLOP/s，以及一步的理论时间 |
 | `_p26_step_breakdown.py` | 100 | 一步 decode 拆四段：staging / replay / 分页注意力（24%）/ 其余 |
 | `_show_scale.py` | 34 | 把 `data/scale_*.json` 打成表，不重跑 |
-| `int8_linear.py` | 222 | W8A8 线性层：SmoothQuant 标定、逐 token 行量化 kernel、int8 GEMM |
+| `int8_linear.py` | 243 | W8A8 线性层：SmoothQuant 标定、逐 token 行量化（含 `1/s` 融合）kernel、int8 GEMM |
 | `_p74_int8_prof.py` | 59 | 五个 GEMM 的 fp16 / 行量化 / int8-GEMM 三段账（§0.11 表） |
 | `_p75_int8_e2e.py` | 181 | 端到端 fp16 vs int8（`--mode e2e\|fwd`，含首臂偏快的对照） |
 | `_p77_int8_keep.py` | 84 | keep 组合的精度矩阵（rel / top-1），确定性口径 |
@@ -1769,6 +1893,10 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_p79_prefill_int8.py` | 73 | prefill 路径的 int8 与 fp16 对比 |
 | `_p80_decode_ab.py` | 81 | 同一张图、同进程交替：一步的 fp16 vs int8（`--keep`/`--head-int8`） |
 | `_p114_int8_e2e_pair.py` | 120 | 端到端配对：两台引擎驻留、交替两轮 |
+| `_p117_prof_final.py` | 113 | 想用 torch.profiler 逐 kernel 摊开最优版一步（CUPTI 报 INVALID_DEVICE，留作记录） |
+| `_p118_int8_share.py` | 185 | 步内消融：int8 那块的占比（head 与 residual 各多少 ms） |
+| `_p119_kernel_floor.py` | 97 | kernel 地板：行量化 / int8 GEMM / bias，CUDA Graph 回放 100 次 |
+| `_p120_graph_wide.py` | 110 | 宽图尺寸 vs 2 的幂图：192 行路由到 192 图 vs 256 图 |
 | `_p81_int8_scan.py` | 158 | 端到端并发扫描（192/256/384/512），每档同进程两臂 + 时钟归一 |
 | `_p82_long_ctx.py` | 255 | 长上下文：单条 1k→32k 的 TTFT/ITL、池子能开多大、撞墙是排队还是报错 |
 | `_p83_kv_q8_gqa.py` | 123 | int8 KV 的三臂对拍：fp16 GQA / int8 GQA / 旧 int8 逐头（§0.13 表） |
@@ -1803,6 +1931,10 @@ bash _w34c_order.sh                           # 块大小 × 准入模式 2×2�
 | `_w128_warn.py` | 20 | 列出 warning 的文件与行号（本仓库多为预热 `a @ b`） |
 | `_w129_show.sh` | 12 | 按 `文件:行` 打印报错行前后 4 行，省得来回开文件 |
 | `_w130_py.sh` | 12 | 一条命令跑 pyright 并打印汇总 + warning（验收用） |
+| `_w132_smoke.sh` | 77 | 起服务冒烟：run_server.sh 默认 int8+compile+图 → chat/流式/metrics |
+| `_w133_p80.sh` | 9 | 修 capture 缩进后重跑 `_p80` 一步 A/B |
+| `_w134_pair.sh` | 13 | 修 capture 缩进后重跑 `_p114` 端到端配对 |
+| `_w135_wide.sh` | 11 | 跑 `_p120_graph_wide.py`（宽图 vs 2 的幂图） |
 | `_w45_finalize.sh` | 25 | 提交前四连：纯 Python / GPU 10 节 / 17 项接线 / pyright |
 | `_w46_check10.sh` | 46 | 容器内第 10 节（多尺寸图）是否真的通过 |
 | `_w50_pool_dtype.sh` | 48 | 池 dtype：int8 构造即 int8、标定期间临时 fp16、fp16 构造即 fp16 |
